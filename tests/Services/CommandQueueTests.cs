@@ -183,6 +183,7 @@ public class CommandQueueTests : IClassFixture<DatabaseTestFixture>
             TargetId = "task-1",
             Operation = "start",
             ExpiresAt = DateTimeOffset.UtcNow.AddMinutes(5),
+            IsIdempotent = true,
         });
 
         var command = await queue.ClaimNextDueAsync("worker-1");

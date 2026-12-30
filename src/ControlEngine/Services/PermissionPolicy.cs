@@ -1,6 +1,7 @@
 namespace CornerOffice.Cockpit.Engine.Services;
 
 using CornerOffice.Cockpit.Shared;
+using CornerOffice.Cockpit.Shared.Contracts;
 using CornerOffice.Cockpit.Shared.Models;
 
 /// <summary>
@@ -9,25 +10,65 @@ using CornerOffice.Cockpit.Shared.Models;
 /// Effective rights = project policy ∩ actual provider permissions; no role may
 /// override a native provider denial. Role presets are not runtime guarantees.
 ///
+/// Layers (all must pass):
+///   1. Provider capability — native provider permissions are authoritative.
+///   2. Role preset — Intern/Associate/Senior/Specialist/TeamLead heuristics.
+///   3. Grant verification (when IGrantStore is provided) — authoritative
+///      project-policy check that the principal is granted the action on scope.
+///
 /// Fail-closed principles:
-///   * Unknown actions are denied (they do not skip the provider capability check).
-///   * Unknown roles are denied.
-///   * A provider capability is required for any action that maps to one; if the
-///     provider does not advertise it, the action is denied regardless of role.
-///   * Scope must be nonempty and relevant to the action; an empty or irrelevant
-///     scope denies the action.
-///   * Role presets are permissive guidelines, not grants: the effective decision
-///     is the intersection of role preset, project policy, and provider capability.
+///   * Unknown actions, unknown roles, empty scope are denied.
+///   * Provider denial overrides role permission.
+///   * When IGrantStore is present and returns false, the action is denied
+///     regardless of role preset.
+///   * When IGrantStore is absent (scaffold mode), role-preset scope checks are
+///      heuristic only — they reject generic/wildcard scopes but cannot verify
+///      actual principal assignment. This is explicitly a scaffold until a real
+///      grant store is wired in (Phase 1).
 /// </summary>
 public sealed class PermissionPolicy
 {
+    private readonly IGrantStore? _grantStore;
+
+    public PermissionPolicy(IGrantStore? grantStore = null)
+    {
+        _grantStore = grantStore;
+    }
+
     /// <summary>
     /// Evaluates whether a role is permitted to perform an action in a given scope,
     /// given the provider's actual capabilities. Returns the permitted flag and a
     /// reason explaining the decision.
+    ///
+    /// NOTE: This overload does not include a principalId. When an IGrantStore is
+    /// configured, grant verification cannot run without a principal. Use
+    /// EvaluateAsync(principalId, ...) for grant-aware evaluation.
     /// </summary>
     public (bool Permitted, string Reason) Evaluate(Role role, string action,
         string scope, ProviderCapability providerCapabilities)
+    {
+        // Scaffold mode: no principalId available for grant lookup. Role presets
+        // are evaluated heuristically; grant verification is skipped and noted.
+        return EvaluateCore(role, action, scope, providerCapabilities, principalId: null,
+            grantAware: false);
+    }
+
+    /// <summary>
+    /// Grant-aware evaluation. Requires a principalId so the IGrantStore can be
+    /// consulted. If no IGrantStore was provided, fails closed for
+    /// scope-dependent actions.
+    /// </summary>
+    public async Task<(bool Permitted, string Reason)> EvaluateAsync(string principalId,
+        Role role, string action, string scope, ProviderCapability providerCapabilities,
+        CancellationToken ct = default)
+    {
+        return await EvaluateCoreAsync(principalId, role, action, scope,
+            providerCapabilities, ct);
+    }
+
+    private (bool Permitted, string Reason) EvaluateCore(Role role, string action,
+        string scope, ProviderCapability providerCapabilities, string? principalId,
+        bool grantAware)
     {
         // Reject null/empty action or scope up front: fail closed.
         if (string.IsNullOrEmpty(action))
@@ -44,7 +85,7 @@ public sealed class PermissionPolicy
         }
 
         // Role preset evaluation. Each preset is checked against the actual scope.
-        return role switch
+        (bool Permitted, string Reason) roleCheck = role switch
         {
             Role.Intern => EvaluateIntern(action, scope),
             Role.Associate => EvaluateAssociate(action, scope),
@@ -53,6 +94,79 @@ public sealed class PermissionPolicy
             Role.TeamLead => EvaluateTeamLead(action, scope),
             _ => (false, $"Unknown role {role}; denied.")
         };
+
+        if (!roleCheck.Permitted)
+            return roleCheck;
+
+        // Grant verification layer (only when a principal and store are available).
+        if (grantAware && principalId is not null && _grantStore is not null)
+        {
+            // Synchronous wrapper — the store is async, but this path is sync.
+            // Callers needing grant verification should use EvaluateAsync.
+            var grantTask = _grantStore.IsGrantedAsync(principalId, scope, action);
+            grantTask.Wait();
+            if (!grantTask.Result)
+            {
+                return (false, $"No authoritative grant for principal '{principalId}' on scope '{scope}' for action '{action}'; denied.");
+            }
+        }
+        else if (grantAware && _grantStore is null)
+        {
+            // Fail closed: grant-aware evaluation requested but no store configured.
+            return (false, "No grant store configured; scope-dependent action denied (fail closed).");
+        }
+
+        return roleCheck;
+    }
+
+    private async Task<(bool Permitted, string Reason)> EvaluateCoreAsync(string principalId,
+        Role role, string action, string scope, ProviderCapability providerCapabilities,
+        CancellationToken ct)
+    {
+        // Reject null/empty action or scope up front: fail closed.
+        if (string.IsNullOrEmpty(action))
+            return (false, "Action is required; empty actions are denied.");
+        if (string.IsNullOrEmpty(scope))
+            return (false, $"Scope is required for action '{action}'; empty scopes are denied.");
+
+        // Native provider permissions are always authoritative and cannot be broadened.
+        var providerRequired = RequiredProviderCapability(action);
+        if (providerRequired != ProviderCapability.None &&
+            !providerCapabilities.HasFlag(providerRequired))
+        {
+            return (false, $"Provider does not support '{action}'; native permission restriction is authoritative.");
+        }
+
+        // Role preset evaluation.
+        (bool Permitted, string Reason) roleCheck = role switch
+        {
+            Role.Intern => EvaluateIntern(action, scope),
+            Role.Associate => EvaluateAssociate(action, scope),
+            Role.Senior => EvaluateSenior(action, scope),
+            Role.Specialist => EvaluateSpecialist(action, scope),
+            Role.TeamLead => EvaluateTeamLead(action, scope),
+            _ => (false, $"Unknown role {role}; denied.")
+        };
+
+        if (!roleCheck.Permitted)
+            return roleCheck;
+
+        // Grant verification layer — authoritative project-policy check.
+        if (_grantStore is not null)
+        {
+            var granted = await _grantStore.IsGrantedAsync(principalId, scope, action, ct);
+            if (!granted)
+            {
+                return (false, $"No authoritative grant for principal '{principalId}' on scope '{scope}' for action '{action}'; denied.");
+            }
+        }
+        else
+        {
+            // Fail closed: grant-aware evaluation requested but no store configured.
+            return (false, "No grant store configured; scope-dependent action denied (fail closed).");
+        }
+
+        return roleCheck;
     }
 
     /// <summary>

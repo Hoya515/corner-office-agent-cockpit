@@ -29,6 +29,29 @@ public interface IEventStore
     Task<long> GetCursorAsync(string sessionId, CancellationToken ct = default);
 }
 
+/// <summary>
+/// Authoritative grant store for permission checks.
+///
+/// Effective rights = project policy ∩ actual provider permissions. This store
+/// represents the project-policy side: whether a principal (employee/session)
+/// is granted an action on a scope/target. It is consulted by PermissionPolicy
+/// alongside role presets and provider capabilities.
+///
+/// Until a real grant store is implemented, PermissionPolicy runs in fail-closed
+/// scaffold mode: scope-dependent actions are denied unless a grant can be
+/// confirmed.
+/// </summary>
+public interface IGrantStore
+{
+    /// <summary>
+    /// Returns true if the principal is authoritatively granted the action on the
+    /// given scope. Returns false when no grant exists or the store is not yet
+    /// implemented (fail closed).
+    /// </summary>
+    Task<bool> IsGrantedAsync(string principalId, string scope, string action,
+        CancellationToken ct = default);
+}
+
 public interface ICommandQueue
 {
     /// <summary>Enqueue a new command with unique ID, expiration, and preconditions.</summary>
@@ -48,10 +71,17 @@ public interface ICommandQueue
         CancellationToken ct = default);
 
     /// <summary>
-    /// Reclaim commands whose claim lease has expired (claimed but never completed).
-    /// Returns commands reset to pending for retry.
+    /// Reconciles claims whose claim lease has expired.
+    /// Resets only idempotent claims back to pending (safe to retry).
+    /// Non-idempotent claims are left in 'claimed' and must be reconciled manually.
     /// </summary>
     Task<IReadOnlyList<Command>> ReconcileStaleClaimsAsync(CancellationToken ct = default);
+
+    /// <summary>
+    /// Lists all expired claims (idempotent and non-idempotent) without modifying
+    /// them. Non-idempotent entries require operator reconciliation before retry.
+    /// </summary>
+    Task<IReadOnlyList<Command>> ListStaleClaimsAsync(CancellationToken ct = default);
 
     /// <summary>List all pending, unexpired, unclaimed commands.</summary>
     Task<IReadOnlyList<Command>> ListPendingAsync(CancellationToken ct = default);

@@ -20,7 +20,23 @@ using Microsoft.Data.Sqlite;
 ///   2. The worker dispatches the command and calls CompleteAsync with the outcome.
 ///   3. CompleteAsync flips status to completed (or failed) and records the outcome.
 ///   4. Claims that outlive their lease (claimed_at + leaseTtl) are considered
-///      abandoned and can be reclaimed by ReconcileStaleClaimsAsync.
+///      potentially abandoned. ReconcileStaleClaimsAsync resets ONLY idempotent
+///      claims back to pending (safe to retry). Non-idempotent claims are left
+///      in 'claimed' status and must be reconciled by an operator before retry —
+///      the external effect may already have been performed, or the worker may
+///      still be running. A database claim does NOT imply exactly-once external
+///      effects.
+///
+/// Concurrency safety:
+///   * ClaimNextDueAsync uses a single atomic UPDATE…WHERE status='pending', so
+///     two workers cannot claim the same command.
+///   * CompleteAsync requires the completing worker to match claimed_by, so a
+///     stale worker cannot complete another worker's command.
+///   * If a slow worker's lease expires and ReconcileStaleClaimsAsync resets an
+///     idempotent command, the slow worker may still complete it afterward — but
+///     CompleteAsync will throw because the command is no longer 'claimed' by
+///     that worker (it's back to 'pending'). The reclaimed command can be claimed
+///     by a new worker; the old worker's completed-at/outcome write is rejected.
 /// </summary>
 public sealed class CommandQueue : ICommandQueue
 {
@@ -61,8 +77,7 @@ VALUES (@id, @targetType, @targetId, @operation, @payload, @expiresAt,
 
     /// <summary>
     /// Atomically claims the earliest due, unexpired, unclaimed command.
-    /// Returns null when none is available. The claim is leased for _leaseTtl;
-    /// abandoned claims can be reclaimed via ReconcileStaleClaimsAsync.
+    /// Returns null when none is available. The claim is leased for _leaseTtl.
     /// </summary>
     public async Task<Command?> ClaimNextDueAsync(string workerId,
         CancellationToken ct = default)
@@ -104,6 +119,7 @@ WHERE claimed_by = @workerId AND claimed_at = @now AND status = 'claimed';
     /// <summary>
     /// Marks a claimed command as completed or failed and records the outcome.
     /// Only the worker that holds the claim may complete it.
+    /// Throws if the command is not claimed by this worker or is no longer claimed.
     /// </summary>
     public async Task CompleteAsync(string commandId, string workerId,
         string? outcome, CancellationToken ct = default)
@@ -128,22 +144,37 @@ WHERE command_id = @id
         var rowsAffected = await cmd.ExecuteNonQueryAsync(ct);
         if (rowsAffected == 0)
         {
-            // The command was not claimed by this worker, or was already completed/failed.
-            // This is a protocol violation: investigate rather than silently ignoring.
+            // The command was not claimed by this worker, or is no longer in
+            // claimed state (e.g. its lease expired and it was reclaimed or
+            // reset to pending). This is a protocol violation.
             throw new InvalidOperationException(
                 $"Command {commandId} is not claimed by worker {workerId} or is no longer in claimed state.");
         }
     }
 
     /// <summary>
-    /// Reclaims commands whose claim lease has expired (claimed but never completed).
-    /// Returns the commands that were reset to pending so they can be retried.
-    /// Non-idempotent commands should not be retried without reconciliation.
+    /// Reconciles claims whose lease has expired (claimed but never completed).
+    ///
+    /// Safe-retry contract:
+    ///   * Idempotent commands (IsIdempotent = 1) are reset to 'pending' and
+    ///     returned as safe to retry. Their external effect can be safely
+    ///     repeated or is known to have no side effects.
+    ///   * Non-idempotent commands are LEFT in 'claimed' status and are NOT
+    ///     returned. Their external effect may already have been performed
+    ///     before the worker crashed, or the worker may still be running.
+    ///     Blindly retrying them risks duplicate external effects. An operator
+    ///     must reconcile them using ListStaleClaimsAsync before retry.
+    ///
+    /// This method does NOT verify external outcomes — it cannot know whether a
+    /// crashed worker's effect was already applied. It only applies the database
+    /// lease policy. Callers must not treat a returned command as exactly-once;
+    /// they must re-check preconditions and external state before dispatching.
     /// </summary>
     public async Task<IReadOnlyList<Command>> ReconcileStaleClaimsAsync(CancellationToken ct = default)
     {
         var leaseExpiry = ToUtcString(DateTimeOffset.UtcNow.Subtract(_leaseTtl));
 
+        // Only idempotent expired claims are safe to auto-retry.
         using var cmd = _db.Connection.CreateCommand();
         cmd.CommandText = @"
 UPDATE commands
@@ -153,6 +184,7 @@ SET status = 'pending',
 WHERE status = 'claimed'
   AND claimed_at IS NOT NULL
   AND claimed_at < @leaseExpiry
+  AND is_idempotent = 1
 RETURNING command_id, target_type, target_id, operation, payload, expires_at,
           preconditions, is_idempotent, status, claimed_by, claimed_at,
           completed_at, outcome, created_at;
@@ -166,6 +198,36 @@ RETURNING command_id, target_type, target_id, operation, payload, expires_at,
             reclaimed.Add(ReadCommand(reader));
         }
         return reclaimed;
+    }
+
+    /// <summary>
+    /// Lists all expired claims (idempotent and non-idempotent) whose lease has
+    /// passed, without modifying them. Non-idempotent entries require operator
+    /// reconciliation before retry; idempotent entries can be retried via
+    /// ReconcileStaleClaimsAsync.
+    /// </summary>
+    public async Task<IReadOnlyList<Command>> ListStaleClaimsAsync(CancellationToken ct = default)
+    {
+        var leaseExpiry = ToUtcString(DateTimeOffset.UtcNow.Subtract(_leaseTtl));
+        var results = new List<Command>();
+        using var cmd = _db.Connection.CreateCommand();
+        cmd.CommandText = @"
+SELECT command_id, target_type, target_id, operation, payload, expires_at,
+       preconditions, is_idempotent, status, claimed_by, claimed_at,
+       completed_at, outcome, created_at
+FROM commands
+WHERE status = 'claimed'
+  AND claimed_at IS NOT NULL
+  AND claimed_at < @leaseExpiry
+ORDER BY claimed_at ASC";
+        cmd.Parameters.AddWithValue("@leaseExpiry", leaseExpiry);
+
+        using var reader = await cmd.ExecuteReaderAsync(ct);
+        while (await reader.ReadAsync(ct))
+        {
+            results.Add(ReadCommand(reader));
+        }
+        return results;
     }
 
     public async Task<IReadOnlyList<Command>> ListPendingAsync(CancellationToken ct = default)
@@ -194,7 +256,6 @@ ORDER BY created_at ASC";
     public async Task<IReadOnlyList<Command>> ListClaimedAsync(CancellationToken ct = default)
     {
         var results = new List<Command>();
-        var now = ToUtcString(DateTimeOffset.UtcNow);
         using var cmd = _db.Connection.CreateCommand();
         cmd.CommandText = @"
 SELECT command_id, target_type, target_id, operation, payload, expires_at,

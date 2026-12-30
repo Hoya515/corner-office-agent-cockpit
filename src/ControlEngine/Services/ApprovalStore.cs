@@ -195,22 +195,36 @@ WHERE 1=1";
         if (approval is null)
             return true;
 
-        // An approval is stale if another request for the same target has a
-        // different (newer) revision fingerprint. Newer revisions invalidate
-        // stale approvals regardless of which request came later.
+        // The authoritative current revision for a target is the fingerprint of
+        // the LATEST request (by requested_at) for that target. An approval is
+        // stale only if its fingerprint differs from the current one. This
+        // avoids marking every historical request stale when multiple revisions
+        // exist — only requests whose fingerprint is not the current one are
+        // stale.
+        //
+        // LIMITATION: this compares against stored approval-request fingerprints.
+        // If the external target changes without a new approval request being
+        // created (e.g. a PR gets a new commit), IsStaleAsync cannot detect it.
+        // Dispatch must validate the external target state independently before
+        // acting. See Program.cs — per-install authorization and control
+        // endpoints are not yet enabled (Phase 1).
         using var cmd = _db.Connection.CreateCommand();
         cmd.CommandText = @"
-SELECT COUNT(*)
+SELECT target_revision_fingerprint
 FROM approval_requests
 WHERE target_type = @targetType
   AND target_id = @targetId
-  AND target_revision_fingerprint <> @targetRevisionFingerprint";
+ORDER BY requested_at DESC, approval_id DESC
+LIMIT 1";
         cmd.Parameters.AddWithValue("@targetType", approval.TargetType);
         cmd.Parameters.AddWithValue("@targetId", approval.TargetId);
-        cmd.Parameters.AddWithValue("@targetRevisionFingerprint", approval.TargetRevisionFingerprint);
 
-        var count = Convert.ToInt64(await cmd.ExecuteScalarAsync(ct));
-        return count > 0;
+        var currentFingerprint = (string?)await cmd.ExecuteScalarAsync(ct);
+        if (currentFingerprint is null)
+            return true; // no current revision found — fail closed
+
+        return !string.Equals(approval.TargetRevisionFingerprint, currentFingerprint,
+            StringComparison.Ordinal);
     }
 
     public async Task RecordDispatchStatusAsync(string approvalId, string status,
