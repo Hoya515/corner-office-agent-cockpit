@@ -2,7 +2,7 @@
 name: Feature Request
 about: Suggest an idea for this project
 title: "[FEATURE] "
-labels: ["type: feature"]
+labels: ["type: feature", "status: dev-impl"]
 assignees: []
 ---
 
@@ -30,6 +30,10 @@ A clear and concise description of any alternative solutions or features you've 
 
 - [ ] Yes — needs Project Owner priority call before implementation
 - [ ] No — straightforward implementation
+
+## Workflow status
+
+New tickets enter the `status: dev-impl` queue for kanban visibility; the label is not scope approval. Move to `status: qa-review` when work is submitted for independent QA and to `status: owner-approved` only after the Owner approves the exact reviewed head. Use `status: blocked` when stalled. Keep one current status label.
 
 ## Related
 

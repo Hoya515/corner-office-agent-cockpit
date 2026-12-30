@@ -10,6 +10,8 @@
 
 This is the project role roster, not a grant of GitHub access or an assertion that AI assistants have separate GitHub user accounts. Agent contributions may be made through an authorized connection; record the actual actor and AI assistance accurately. Do not invent a co-author email, use another identity, or equate an agent display name with authenticated review authority.
 
+Rune's GitHub App (`rune-qa-hoya515[bot]`) has successfully authenticated to create a planning PR (#2); ongoing QA automation and provider integration are deferred until Corner Office is ready and the Owner authorizes wiring. Until then, use independent manual ChatGPT review sessions for developer PRs and Claude or another independent reviewer for Rune-authored changes. App registration and PR creation alone do not prove automated QA, enforceable role separation, or approval eligibility.
+
 All contributors follow the same repository process. A planning contribution authored by QA must be independently reviewed by someone other than its author; ChatGPT must not sign off on its own planning or implementation changes. The Owner decides how to obtain independent review when roles share an account or when an automated reviewer cannot submit distinct GitHub approval.
 
 ## Work protocol
@@ -21,6 +23,8 @@ All contributors follow the same repository process. A planning contribution aut
 5. Developer responds to findings and pushes a new head. Old QA approval and any previous Owner decision no longer authorize the updated revision. QA does not duplicate reviews for an unchanged head unless explicitly asked.
 6. Owner reviews independent QA, required checks and open conversations before deciding APPROVED / REJECTED / NEEDS REVISION for that head.
 7. Merge only with authorized approval at the current head. Revalidate immediately before merge and enforce an expected-head guard where available; otherwise use an explicit manual merge workflow. Archive verified outcome and evidence. Do not claim merged until GitHub confirms it.
+
+Maintain kanban status labels: new tickets enter `status: dev-impl` for visibility (not authorization), then `status: qa-review` on submission and `status: owner-approved` only after exact-head Owner approval. Use `status: blocked` for stalled work; replace the previous status label at each transition. Maintain the explicit Owner / Developer / QA sign-off sections in the PR template.
 
 Templates are documentation, not branch protection or an enforcement mechanism. Verify actual permissions/rulesets and required checks during Phase 0. Keep all state changes attributable, timestamped and linked to the actual review or commit. Never give a reviewer permission to merge merely by checking a box.
 

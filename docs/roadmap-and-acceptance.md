@@ -4,6 +4,8 @@ Status: proposed pre-build baseline, pending Owner approval. These are requireme
 
 ## Phase 0 — Feasibility and risk validation (blocking)
 
+Setup evidence: Rune's GitHub App has authenticated and created planning PR #2 under `rune-qa-hoya515[bot]`. This confirms PR creation only; automated review, event delivery, distinct reviewer/Owner enforcement, and persistent app wiring remain unvalidated. The Owner has deferred ongoing app integration until Corner Office is ready. Use independent manual reviews in the meantime and track remaining P0-05 capability checks; if not yet available, record the manual fallback and explicit exclusion rather than claim completion.
+
 Use an isolated workspace and synthetic fixtures. Do not modify production repositories, record live private transcripts, collect secrets, or run privileged/destructive demonstrations.
 
 | ID | Spike | Required evidence |
@@ -12,7 +14,7 @@ Use an isolated workspace and synthetic fixtures. Do not modify production repos
 | P0-02 | Windows-first local development | Clean setup on intended Windows machine; record exact Node, package manager, Bash/Docker or native prerequisites; health check, sample telemetry, clean shutdown, data locations |
 | P0-03 | Claude Code capabilities | Synthetic harmless tool call observed, a separate native blocking gate genuinely denies it before execution, allow/reject/timeout documented, session/message/cancel capabilities checked |
 | P0-04 | Codex capabilities | Synthetic task and event stream via supported local integration; test native approval/interrupt where exposed, document gaps; hosted ChatGPT is GitHub-only unless authorized direct support is proven |
-| P0-05 | GitHub workflow | Test sandbox issue, branch, PR and exact head identity; fetch checks/reviews and demonstrate stale-head rejection; confirm distinct authorized reviewer/owner identity and actual rules or documented manual fallback |
+| P0-05 | GitHub workflow | Test sandbox issue, branch, PR and exact head identity; fetch checks/reviews and demonstrate stale-head rejection; confirm distinct authorized reviewer/owner identity and actual rules or documented manual fallback; record Rune App PR-authorship proof and deferred automated QA wiring |
 | P0-06 | Threat model and reliability | Document trust boundaries, credential scopes, untrusted event content, local binding/auth, timeouts, disconnect, stale approvals, command reconciliation, and data retention |
 | P0-07 | Architecture decision records | Runtime and packaging choice, provider API/capability contract, persistence strategy, test harness and accepted MVP exclusions |
 

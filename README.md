@@ -33,11 +33,13 @@ GitHub — The Office
 | Label | Meaning |
 |-------|---------|
 | `type: bug` / `type: feature` / `type: task` | What kind of work |
-| `status: dev-impl` | In development |
+| `status: dev-impl` | Initial developer queue / in development; not a scope approval |
 | `status: qa-review` | With QA for independent review |
 | `status: owner-approved` | Stamped APPROVED, ready to merge |
 | `status: blocked` | Stalled, waiting on decision or fix |
 | `priority: p0-critical` / `p1-high` / `p2-medium` / `p3-low` | Urgency |
+
+New issue templates retain the initial `status: dev-impl` label for kanban visibility. Move a ticket to `status: qa-review` when submitted for QA, or `status: owner-approved` only after the Owner approves the exact reviewed head. Keep one current status label; use `status: blocked` for stalls. Labels and checkboxes do not grant authority.
 
 ### Intended branch protection and merge policy
 

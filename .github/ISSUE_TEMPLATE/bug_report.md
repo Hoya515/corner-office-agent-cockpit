@@ -2,7 +2,7 @@
 name: Bug Report
 about: Something isn't working — file a bug
 title: "[BUG] "
-labels: ["type: bug"]
+labels: ["type: bug", "status: dev-impl"]
 assignees: []
 ---
 
@@ -37,6 +37,10 @@ If applicable, add screenshots or log output to help explain the problem.
 - Severity and scope:
 - Proposed regression test:
 - Sanitize any attached logs, credentials, transcripts and screenshots.
+
+## Workflow status
+
+New tickets enter the `status: dev-impl` queue for kanban visibility; the label is not scope approval. Move to `status: qa-review` when work is submitted for independent QA and to `status: owner-approved` only after the Owner approves the exact reviewed head. Use `status: blocked` when stalled. Keep one current status label.
 
 ## Related
 
