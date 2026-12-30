@@ -2,7 +2,7 @@
 
 **Vision:** A multi-agent manager that makes you *feel like the boss in a corner office*, not a SOC analyst staring at a gray dashboard. Your agents are employees; you manage them from a big desk with an in-tray, a red-ink stamp, an org chart on the wall, and a window onto the fleet.
 
-**Technical foundation:** Build on **[Agents Observe](https://github.com/simple10/agents-observe)** (Claude Code hooks → SQLite API server → React dashboard) as the event capture layer, then wrap it in the corner-office frontend. No agent instrumentation needed — Claude Code hooks already stream every tool call, subagent spawn, and file edit.
+**Technical foundation:** Build on **[Agents Observe](https://github.com/simple10/agents-observe)** (Claude Code hooks → SQLite API server → React dashboard) as the event capture layer, then wrap it in the corner-office frontend. Reuse its available Claude Code/Codex telemetry. Observation is not control: authorized intervention and reliable delivery need separate provider adapters and a control engine.
 
 ---
 
@@ -16,20 +16,20 @@ Your personal command surface, always visible.
 | Element | Purpose |
 |---------|---------|
 | **Nameplate** | Your name + title ("The Boss"). Personal, editable. |
-| **In-Tray** | A stack of papers = items awaiting *your* decision. Each paper: agent name, task one-liner, risk/confidence flag, time waiting. Click a paper to open it for review. |
-| **Red Ink Stamp** | The star interaction. Three physical stamps: **APPROVED**, **REJECTED**, **NEEDS REVISION**. Click → satisfying stamp animation + sound → decision recorded → paper moves to out-tray. |
+| **In-Tray** | A stack of papers = items awaiting *your* decision. Each paper: agent name, task one-liner, risk and evidence flag, time waiting. Click a paper to open it for review. |
+| **Red Ink Stamp** | The star interaction. Three physical stamps: **APPROVED**, **REJECTED**, **NEEDS REVISION**. Review the exact target and evidence → confirm stamp → persist decision → show delivery/verification status; only file completed work after the intended action succeeds. Animation and optional sound acknowledge the recorded decision, not an unconfirmed execution. |
 | **Out-Tray** | Completed, signed-off work. Searchable history of what you've approved. |
 | **Phone** | Escalations & urgent alerts. Blinking light = something needs you *now* (stuck agent, error loop, runaway cost). |
 | **Intercom / Buzzer** | Quick direct message to one agent, or broadcast to the whole team. |
 | **Notepad** | Your private scratchpad / reminders to self. |
 
 ### The Office Floor (around your desk)
-Each agent gets a **cubicle / desk station** arranged around your desk.
+Each employee gets a **cubicle / desk station** arranged around your desk. A department represents a project; employees may hold assignments across departments. A desk summarizes a persistent employee and their active sessions, not a transient process.
 
 | Element | Purpose |
 |---------|---------|
 | **Agent desk** | Name + title/role (Intern, Associate, Senior, Specialist, Team Lead). |
-| **Status light** | Green = busy working; Yellow = waiting on you; Red = stuck/error; Blue = idle/on break; Gray = offline. |
+| **Status light** | Green = busy working; Yellow = waiting on you; Red = stuck/error; Blue = idle/on break; Gray = offline or unknown (explicitly distinguish confirmed offline from stale/disconnected telemetry). |
 | **Current task** | One-line task description above the desk. |
 | **Progress** | A real task checklist (done/in-progress/blocked) — *no fake percentage bars*. |
 | **Call button** | Buzz that agent's intercom. |
@@ -42,10 +42,11 @@ The view outside your office = fleet health, told as **weather**:
 - **Sunny** = all agents green, nothing stuck
 - **Cloudy** = a few yellow (waiting on you)
 - **Stormy** = red agents, errors, escalations
-- **Night** = everyone offline / after hours
+- **Night** = everyone confirmed offline / after hours
+- **Fog** = telemetry stale or unavailable; never imply that silence means healthy
 
 ### The Filing Cabinet (sidebar / drawer)
-Team memory: approved work history, past decisions, reusable templates, agent performance notes. Immutable once filed (like the vault convention: sources are immutable).
+Team memory: approved work history, past decisions, reusable templates, agent performance notes. Filed decisions are append-only; corrections are linked amendments. Retention/purge of sensitive artifacts is explicitly controlled, with audit metadata preserved.
 
 ---
 
@@ -55,17 +56,19 @@ You're the Boss. Agents are employees with clear roles:
 
 | Role | What they can do | What needs your stamp |
 |------|-----------------|----------------------|
-| **Intern** | Read files, run read-only searches | Everything — every write/edit/command needs approval |
-| **Associate** | Edits in non-critical paths, tests | File writes, shell commands, exports |
-| **Senior** | Most autonomous work | Deploys, destructive commands, cross-session messaging |
+| **Intern** | Approved read-only tools within assigned scope | Any attempted mutation or additional capability requires explicit authorization and provider support |
+| **Associate** | Policy-allowed edits/tests within assigned non-critical paths | Writes or commands outside preauthorized scope, exports, sensitive actions |
+| **Senior** | Policy-allowed autonomous work within project boundaries | Deploys, destructive commands, permission changes and sensitive cross-session actions |
 | **Specialist** | One domain (OCR, export, camera, import) | Anything outside their domain |
-| **Team Lead** | Spawns/supervises interns/associates | Structural changes, new agent spawns |
+| **Team Lead** | Supervises and delegates to existing approved employees | Structural changes or spawning new agents beyond explicit limits |
+
+These are proposed presets, not runtime guarantees; all effective rights are the intersection of project policy and actual provider permissions. No role may override a native denial.
 
 Each agent has:
 - Name, title/role, avatar (subtle — avoid cute anthropomorphism per Swarm UI anti-patterns)
 - Permissions level
 - Current status + task
-- Performance / decision history (how often you approve/reject them)
+- Performance / decision history (verified outcomes, review rounds, regressions, and time; not raw approval rate)
 - "Hired on" date
 
 ---
@@ -76,115 +79,126 @@ This is what separates a cockpit from a dashboard. You don't *watch* agents; you
 
 ### A. Stamp Decisions (in-tray)
 When an agent finishes a task or reaches a gate, a paper lands in your in-tray. You:
-- **APPROVED** → agent proceeds / work is filed
-- **REJECTED** → work is sent back with a note (typed into a "marginalia" box)
+- **APPROVED** → authorize only the scoped action; dispatch if supported and file only on verified completion
+- **REJECTED** → deny the specific operation or return the work with a note (typed into a "marginalia" box)
 - **NEEDS REVISION** → agent must redo specific parts; you mark which
 
-Each stamp is recorded with timestamp + your comment. Stamp sounds + animation for satisfaction.
+Each stamp records actor, UTC timestamp, comment, target type, immutable target revision/operation fingerprint, and outcome. A task/PR sign-off is not a tool-call authorization. A newer revision invalidates stale approvals; history remains immutable. A failed delivery remains actionable, not marked complete.
 
 ### B. Veto a Single Step (intervention)
-Stop one specific tool call or action mid-run without killing the whole agent. Like pulling an employee aside mid-task. ("Don't run that rm command.")
+Block a pending tool call before execution using a verified provider gate. For already running work, request cancellation only when supported; a cancellation request is not a guaranteed stop or rollback. Unsupported actions are disabled.
 
 ### C. Mid-Run Correction
-Give an agent new instructions without stopping them. Course-correct in real time.
+Send a correction through an authenticated, supported provider adapter or queue it for a safe handoff. Distinguish queued, delivered, acknowledged, failed and unsupported states.
 
 ### D. Promote / Fire
-- **Promote:** raise an agent's permissions, let them spawn sub-agents, take on more autonomy.
-- **Fire:** remove/delete an agent. Their desks clears, tasks reassign or cancel. (With confirmation — you don't fire by accident.)
+- **Promote:** request an explicit, owner-approved policy change within the provider's enforceable capabilities. A title alone changes no authority.
+- **Fire:** archive the employee identity after explicit confirmation; revoke new assignments, request supported cancellation, and reassign or cancel outstanding tasks. Preserve audit history and do not silently delete provider sessions or data.
 
 ### E. Reassign
-Move a task from one agent's desk to another's.
+Reassign at a safe checkpoint or after the previous run is reconciled; preserve the original handoff, worktree, attempt and audit trail. Avoid concurrent ownership of the same mutable workspace.
 
 ### F. Call / Meeting
 - **Intercom:** direct message to one agent.
 - **Team meeting:** broadcast to all agents at once.
 
 ### G. Approval Batching
-Batch related approvals so you don't get approval fatigue on trivial items (per Swarm UI guidance: gate on reversibility + blast radius, not importance).
+Batch related, individually enumerated approvals only when policy and risk permit. Recheck every scope and revision at execution; never batch sensitive/destructive operations into an open-ended grant.
 
 ---
 
-## 4. Technical Architecture
+## 4. Product scope and technical architecture
 
-### Capture layer (reuse)
-**Agents Observe** already does this:
+### Department and project management
+
+Every department maps to a project and may link a canonical GitHub repository, working root, roadmap, policies, budget, documentation, and assigned employees. Project selection scopes tasks, agent events, permissions and credentials.
+
+Add an assignment board (priority, dependencies, blocked reasons), office calendar (scheduled and recurring tasks), project briefcases (requirements, diff, test/QA artifacts and handoff), employee handbook (versioned policies), accounting (measured usage and clearly labeled estimates), performance reports (verified outcomes, not approval quotas), and emergency controls (pause dispatch; cancel/deny only supported operations). Local notepad and filing cabinet remain available without external integrations. Obsidian sync is optional, explicit, and never a source of authority.
+
+### Layered architecture
+
 ```
-Claude Code Hooks → observe_cli.mjs → API Server (SQLite) → React Dashboard
+Corner Office UI (React / TypeScript)
+    |
+Office Control Engine (local application service)
+    |-- task and dependency scheduler
+    |-- permission policy + immutable approval records
+    |-- durable command queue, outcome reconciliation, audit log
+    |-- project and GitHub integration
+    |-- Office SQLite database (separate ownership from observe.db)
+    |
+Provider adapters (Claude Code, Codex, GitHub, future providers)
+    |-- Agents Observe (telemetry only)
+    |-- provider-native control interfaces
+    |-- GitHub repository workflow
 ```
-- Hooks: PreToolUse, PostToolUse, Notification, etc.
-- Event stream stored in SQLite (`observe.db`)
-- WebSocket pushes live events to clients
-- Agent hierarchy (parent/child subagents) captured automatically
 
-### Corner Office Frontend (new)
-A React (or Electron desktop) app that:
-1. Connects to the Agents Observe API / WebSocket (or reads the SQLite directly)
-2. Renders the office scene (desk, cubicles, org chart, window)
-3. Maps events to office state:
-   - New agent spawned → new desk appears, "hired" notification
-   - Agent starts a task → status light green, task appears
-   - Agent finishes + needs approval → paper lands in in-tray
-   - Agent errors → status light red, phone blinks
-   - Agent idle → status light blue, moves to "break room" area
-4. Sends boss decisions back:
-   - Stamp decision → POST to API → agent receives instruction via hooks/cross-session messaging
-   - Veto → inject stop signal into the running agent
-   - Promote/fire → update agent record + permissions
+Use supported REST/WebSocket contracts to read telemetry; do not write directly to upstream SQLite. Pin the upstream version/commit and preserve its MIT license and copyright when copying or distributing code. Investigate the existing dashboard-theme registry as a reusable UI surface rather than assuming a fork is required. Favor a local browser deployment first; assess Electron/plugin packaging after the core is proven.
 
-### Deployment options
-- **Plugin:** Install as a Claude Code plugin alongside Agents Observe (single `claude plugin install`)
-- **Desktop app:** Electron wrapper, runs locally, reads `~/.agents-observe/` or plugin data dir
-- **Web:** Localhost React dashboard (port 4981 pattern)
+### Provider capabilities
 
----
+Adapters must expose observed capabilities and version, identity, health, available operations, and safe failure semantics. Supported candidates:
+- **Claude Code:** telemetry via Agents Observe; synchronous provider-native approval gates and lifecycle operations require validation.
+- **Codex:** telemetry support exists upstream; a documented local app-server/SDK integration is a candidate for control, subject to validation.
+- **Hosted ChatGPT / remote agents:** GitHub-based handoffs until an authorized, supported control integration is proven. Do not claim local process control of hosted sessions.
+- **GitHub:** project/issue/PR/check/review evidence and authorized mutations; never infer authority from an agent display name.
 
-## 5. Data Model (extensions to Agents Observe)
+For each adapter, validate start/resume, observe, gate, cancel, message, and acknowledgement separately. An unsupported capability stays disabled (with an explanation). A provider's native permission restrictions are always authoritative and cannot be broadened by a cockpit stamp.
 
-| Table | Key Fields |
-|-------|-----------|
-| `employees` (agents) | id, name, role/title, permissions_level, status, created_at, last_active, parent_id (reports to) |
-| `desks` (workstations) | id, employee_id, location_x, location_y (office layout), status_light_color |
-| `tasks` (assignments) | id, employee_id, description, status (pending/in-progress/blocked/done), approval_status, created_at, decided_at, decided_by, decision_comment |
-| `decisions` (stamps) | id, task_id, decision_type (approved/rejected/needs_revision), comment, stamped_at, stamped_by |
-| `escalations` (phone alerts) | id, severity, message, acknowledged_at, acknowledged_by |
-| `messages` (intercom) | id, from_employee_id, to_employee_id (null = broadcast), content, sent_at, read_at |
+### Identity, execution and safety
 
----
+Use stable employee IDs (role + provider bindings) separate from execution session IDs, project IDs, and task/run IDs. Link GitHub work by repository identity, issue/PR number and exact head SHA. Isolate assignments in worktrees; detect conflicting branch/worktree ownership and require explicit resolution. Keep agent-generated text and tool payloads untrusted; never treat them as executable control instructions.
 
-## 6. Implementation Roadmap
+Use localhost-only binding by default, per-install authorization for control endpoints, origin/CSRF protection, least-privilege credentials, local secret storage, and redaction of logs/exports. Keep project/transcript data local by default. A disconnected, expired, ambiguous, or stale high-risk approval must fail closed; monitoring can degrade to read-only. Never bypass provider sandbox or permission settings.
 
-### Phase 1 — Foundation (Week 1)
-- Fork/clone Agents Observe as the backend
-- Stand up the corner-office React frontend connected to its API/WebSocket
-- Render: your desk + in-tray (empty), agent cubicles appearing as agents spawn
-- Status lights mapping to agent states
+Use persistent event cursors, deduplicate/reconcile out-of-order events, distinguish unknown/stale from offline, and recover after sleep/restart. Commands use unique IDs, expirations and preconditions; retry only safely idempotent operations, reconcile uncertain outcomes before reissuing. Record the decision separately from dispatch, acknowledgement and verified outcome.
 
-### Phase 2 — The Stamp (Week 2)
-- In-tray: papers appear when agents finish tasks needing approval
-- Red stamp: APPROVED / REJECTED / NEEDS REVISION with animation + sound
-- Decision recorded and sent back to agent
-- Out-tray history
+A full security, workflow and failure-case contract is in [Roadmap and acceptance gates](docs/roadmap-and-acceptance.md).
 
-### Phase 3 — Org Chart & Hierarchy (Week 2-3)
-- Org chart on the wall; click to jump to agent desk
-- Role/permissions model (Intern → Team Lead)
-- Promote / fire actions
+## 5. Data model
 
-### Phase 4 — Communications (Week 3)
-- Intercom direct messages
-- Team broadcast
-- Phone escalations with blinking light
+Logical entities (schema, indexes, constraints and migrations are Phase 1 design deliverables):
 
-### Phase 5 — Window & Filing Cabinet (Week 3-4)
-- Corner window weather = fleet health
-- Filing cabinet: approved history, past decisions, templates
+| Entity | Key responsibility |
+|---|---|
+| Projects | Repository identity, working root, policies and configuration |
+| Providers | Type, version, capability set, health and credential reference (no secrets) |
+| Employees | Persistent identity, name, role, parent, policy, provider bindings |
+| Sessions | Provider session identity, employee/project/run links, freshness and state |
+| Desks | Employee layout and display preferences |
+| Tasks | Requirements, acceptance criteria, assignment, lifecycle, project and issue link |
+| Task dependencies | Directed dependency graph; reject cycles |
+| Runs | Task attempts, session/worktree/branch/commit links |
+| Events | Normalized telemetry with source event ID, cursor and observed timestamps |
+| Approval requests | Specific action or PR head, risk, scope, expiry, state and evidence |
+| Decisions | Append-only actor, target fingerprint, decision, comment, time |
+| Commands | Unique operation ID, preconditions, delivery, acknowledgement and reconciliation |
+| QA reviews | Independent reviewer identity, exact head SHA, findings and verification evidence |
+| Artifacts | References to diffs, reports and test evidence with access policy |
+| Permission policies | Versioned capability, project/path/scope and risk constraints |
+| Escalations | Severity, reason, affected task/session, acknowledgement |
+| Messages | Sender/recipient and delivery/acknowledgement state |
+| Usage records | Measured tokens/resource usage, source, time and estimated cost when available |
 
-### Phase 6 — Polish (Week 4+)
-- Stamp sounds, animations, desk clutter (mug, plant, nameplate)
-- Themes (corner office corner suite vs. home office)
-- "You're fired" confirmation with drama
+Derive status lights, weather, progress and reports from validated state and events; do not use a visual status as a permission decision. Keep migration versioning, foreign keys, transactions, uniqueness constraints, UTC timestamps, backup/restore checks and an append-only audit trail.
 
----
+## 6. Implementation roadmap
+
+The original week-based estimate is replaced by milestone gates. No arbitrary calendar deadline authorizes a phase transition.
+
+| Phase | Scope |
+|---|---|
+| 0 | Validate upstream, Windows setup, GitHub, provider capabilities and genuine approval enforcement |
+| 1 | Local foundation, provider contracts, projects, storage, recoverable telemetry |
+| 2 | Office UI, agent desks and fleet/run/step evidence |
+| 3 | Tasks, dependencies, worktrees and handoff state |
+| 4 | Persistent decisions, safe approvals, policy engine and supported interventions |
+| 5 | GitHub lifecycle, independent exact-head QA and owner-stamped merge |
+| 6 | Messaging, escalations, filing cabinet, handbook and optional documentation sync |
+| 7 | Multi-project operations, scheduling, workload and resource reporting |
+| 8 | Accessibility, sound/animation polish, packaging and release verification |
+
+See [Roadmap and acceptance gates](docs/roadmap-and-acceptance.md) for dependencies, stop conditions, and testable definitions of done. The initial end-to-end product milestone is a small assigned task implemented by Claude, independently reviewed by ChatGPT/Codex, owner-approved against the exact SHA, merged through authorized GitHub controls, and archived with evidence.
 
 ## 7. What Makes It "Fun" (Design Principles)
 
@@ -204,12 +218,13 @@ The **boss** principles to **embrace**:
 
 ---
 
-## 8. Immediate Next Steps
+## 8. Immediate next steps
 
-1. **Clone Agents Observe** and get it running locally (`just start` or `just dev`) to see the event stream and dashboard.
-2. **Choose frontend approach:** React web app (fastest) vs. Electron desktop (feels more like a real "app on your machine").
-3. **Build Phase 1:** desk + cubicles + status lights connected to live events.
-4. **Decide on a name** for the project (something boss-y: "Corner Office," "Chief," "The Desk," "Office Hours," etc.).
+1. Owner reviews and approves the revised plan and Phase 0 gate.
+2. Developer performs the isolated Phase 0 validation spikes (no production data or privileged destructive tests).
+3. QA independently verifies evidence against the exact pinned revisions and documents supported capabilities, limitations and risks.
+4. Owner approves the Phase 0 exit before implementation begins.
+5. Work proceeds in scoped branches/PRs using [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ---
 

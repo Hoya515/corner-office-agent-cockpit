@@ -1,33 +1,44 @@
 ## Summary
 
-What does this PR change? Link to the issue it resolves.
+What does this PR change? Link the issue and roadmap phase/gate.
 
 Closes #
 
-## Owner (Project Owner)
+## Scope and evidence
 
-- [ ] Feature decision / priority confirmed
-- [ ] Final merge approval granted
+- Acceptance criteria:
+- Base / head SHA:
+- Build/test commands and results (include environment):
+- Targeted regression or security probes:
+- Known limitations / not tested:
+- Evidence links (redacted; no secrets or private transcripts):
 
-## Developer (Claude)
+## Developer (or planning contributor)
 
-- [ ] Implementation complete
-- [ ] Unit tests added / updated
-- [ ] Code follows project conventions
-- [ ] Self-reviewed
+- [ ] Implementation or documentation scope complete
+- [ ] Applicable tests added / updated and executed; limitations disclosed
+- [ ] Self-reviewed; project rules and isolated-workspace requirements followed
 
-## QA Engineer (ChatGPT / independent reviewer)
+## Independent reviewer
 
-- [ ] Independent testing performed
-- [ ] Code review completed
-- [ ] Regression testing passed
-- [ ] No new issues introduced
+Reviewer identity:
+Reviewed head SHA:
+Review / findings link:
+- [ ] Independent inspection completed
+- [ ] Applicable verification / regression testing performed (or limitations documented)
+- [ ] Blocking findings resolved and required checks pass
+- [ ] I did not author the changes being approved
 
-## Corner Office
+## Owner decision
 
-- [ ] Stamp decision: APPROVED / REJECTED / NEEDS REVISION
-- [ ] Notes for the team:
+- [ ] Scope / priority confirmed
+- [ ] Exact current head and independent QA evidence checked
+- [ ] Required checks / conversations resolved
+
+Decision: APPROVED / REJECTED / NEEDS REVISION
+Approved head SHA (if applicable):
+Owner notes:
 
 ---
 
-**Reviewers:** Please assign QA for independent review before the Owner stamps approval.
+This checklist documents evidence, not authorization. A changed head invalidates prior QA and Owner approval. An authorized merge must verify the current head and actual GitHub review/check status. The author must not independently approve their own changes. See [CONTRIBUTING.md](../CONTRIBUTING.md).

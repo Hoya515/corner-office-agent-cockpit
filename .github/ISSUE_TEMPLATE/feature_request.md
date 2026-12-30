@@ -2,7 +2,7 @@
 name: Feature Request
 about: Suggest an idea for this project
 title: "[FEATURE] "
-labels: ["type: feature", "status: dev-impl"]
+labels: ["type: feature"]
 assignees: []
 ---
 
@@ -17,6 +17,14 @@ A clear and concise description of what you want to happen.
 ## Describe alternatives you've considered
 
 A clear and concise description of any alternative solutions or features you've considered.
+
+## Acceptance criteria and boundaries
+
+- Expected measurable outcome:
+- Out of scope:
+- Dependencies / roadmap phase:
+- Risk, required permissions and failure behavior:
+- Test or verification plan:
 
 ## Owner decision needed?
 

@@ -2,7 +2,7 @@
 name: Bug Report
 about: Something isn't working — file a bug
 title: "[BUG] "
-labels: ["type: bug", "status: dev-impl"]
+labels: ["type: bug"]
 assignees: []
 ---
 
@@ -30,6 +30,13 @@ If applicable, add screenshots or log output to help explain the problem.
 - OS: [e.g. Windows 11, macOS, Linux]
 - Browser (if applicable): [e.g. Chrome, Safari]
 - Version: [e.g. 0.1.0]
+
+## Regression acceptance criteria
+
+- Affected commit / version:
+- Severity and scope:
+- Proposed regression test:
+- Sanitize any attached logs, credentials, transcripts and screenshots.
 
 ## Related
 
