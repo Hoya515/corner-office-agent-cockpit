@@ -31,6 +31,17 @@ If applicable, add screenshots or log output to help explain the problem.
 - Browser (if applicable): [e.g. Chrome, Safari]
 - Version: [e.g. 0.1.0]
 
+## Regression acceptance criteria
+
+- Affected commit / version:
+- Severity and scope:
+- Proposed regression test:
+- Sanitize any attached logs, credentials, transcripts and screenshots.
+
+## Workflow status
+
+New tickets enter the `status: dev-impl` queue for kanban visibility; the label is not scope approval. Move to `status: qa-review` when work is submitted for independent QA and to `status: owner-approved` only after the Owner approves the exact reviewed head. Use `status: blocked` when stalled. Keep one current status label.
+
 ## Related
 
 Link to any related PRs, issues, or commits.
