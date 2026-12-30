@@ -1,0 +1,19 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+
+  <ItemGroup>
+    <ProjectReference Include="..\Shared\CornerOffice.Cockpit.Shared.csproj" />
+    <ProjectReference Include="..\Adapters\Observe\CornerOffice.Cockpit.Adapters.Observe.csproj" />
+    <ProjectReference Include="..\Adapters\ClaudeCode\CornerOffice.Cockpit.Adapters.ClaudeCode.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.Data.Sqlite" Version="9.0.0" />
+  </ItemGroup>
+
+  <PropertyGroup>
+    <TargetFramework>net9.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+  </PropertyGroup>
+
+</Project>
