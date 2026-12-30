@@ -1,0 +1,34 @@
+# Build outputs
+bin/
+obj/
+*.dll
+*.exe
+*.pdb
+*.cache
+
+# IDE / editor
+.vs/
+.idea/
+*.user
+*.suo
+.DS_Store
+
+# Node
+node_modules/
+dist/
+build/
+*.log
+
+# OS
+Thumbs.db
+Thumbs.db:ehthumbs.db
+Desktop.ini
+$RECYCLE.BIN/
+
+# Local app data / secrets
+*.local.json
+secrets.json
+appsettings.Development.json
+
+# Claude session data (app-managed, not project source)
+.claude/
