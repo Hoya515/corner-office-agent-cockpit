@@ -31,8 +31,31 @@ public interface IEventStore
 
 public interface ICommandQueue
 {
+    /// <summary>Enqueue a new command with unique ID, expiration, and preconditions.</summary>
     Task<string> EnqueueAsync(Command command, CancellationToken ct = default);
-    Task<Command?> DequeueDueAsync(CancellationToken ct = default);
-    Task CompleteAsync(string commandId, string? outcome, CancellationToken ct = default);
+
+    /// <summary>
+    /// Atomically claim the earliest due, unexpired, unclaimed command for a worker.
+    /// Returns null when none is available.
+    /// </summary>
+    Task<Command?> ClaimNextDueAsync(string workerId, CancellationToken ct = default);
+
+    /// <summary>
+    /// Mark a claimed command as completed or failed, recording the outcome.
+    /// Only the worker that holds the claim may complete it.
+    /// </summary>
+    Task CompleteAsync(string commandId, string workerId, string? outcome,
+        CancellationToken ct = default);
+
+    /// <summary>
+    /// Reclaim commands whose claim lease has expired (claimed but never completed).
+    /// Returns commands reset to pending for retry.
+    /// </summary>
+    Task<IReadOnlyList<Command>> ReconcileStaleClaimsAsync(CancellationToken ct = default);
+
+    /// <summary>List all pending, unexpired, unclaimed commands.</summary>
     Task<IReadOnlyList<Command>> ListPendingAsync(CancellationToken ct = default);
+
+    /// <summary>List all currently claimed commands.</summary>
+    Task<IReadOnlyList<Command>> ListClaimedAsync(CancellationToken ct = default);
 }

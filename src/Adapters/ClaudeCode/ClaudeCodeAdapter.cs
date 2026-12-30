@@ -9,12 +9,22 @@ using CornerOffice.Cockpit.Shared.Models;
 /// message, and acknowledgement separately. Native provider permission restrictions are
 /// always authoritative and cannot be broadened by a cockpit stamp; unsupported
 /// capabilities stay disabled with an explanation.
+///
+/// Capabilities are advertised only for operations the adapter actually implements.
+/// The Claude CLI version probe confirms the CLI is present; it does NOT mean
+/// start/resume is implemented. Until start/resume is built against the provider's
+/// native control surface, that operation is reported as unsupported.
 /// </summary>
 public sealed class ClaudeCodeAdapter : IProviderAdapter
 {
     public string ProviderName => "Claude Code";
     public string Version => "local";
-    public ProviderCapability Capabilities { get; private set; } = ProviderCapability.Observe;
+
+    // Observe is the only capability actually implemented by this adapter.
+    // StartResume is intentionally NOT advertised until the start/resume integration
+    // is validated against provider-native control interfaces (Phase 0).
+    public ProviderCapability Capabilities => ProviderCapability.Observe;
+
     public bool Healthy => _healthy;
     public string? HealthNote => _healthNote;
 
@@ -29,52 +39,61 @@ public sealed class ClaudeCodeAdapter : IProviderAdapter
 
     public Task<ProviderHealth> ProbeHealthAsync(CancellationToken ct = default)
     {
-        var caps = ProviderCapability.Observe;
         var notes = new List<string>
         {
             "observe: telemetry capture via Agents Observe hooks"
         };
 
-        // Start/resume: is the Claude CLI available to spawn/resume sessions?
-        bool cliAvailable = IsClaudeCliAvailable(ct);
+        bool cliAvailable;
+        try
+        {
+            cliAvailable = IsClaudeCliAvailable(ct);
+        }
+        catch
+        {
+            cliAvailable = false;
+        }
+
         if (cliAvailable)
         {
-            caps = caps | ProviderCapability.StartResume;
-            notes.Add("start/resume: Claude CLI available");
+            notes.Add("start/resume: Claude CLI present on PATH but not yet implemented; operation unsupported");
         }
         else
         {
-            notes.Add("start/resume: Claude CLI not found on PATH");
+            notes.Add("start/resume: Claude CLI not found on PATH; operation unsupported");
         }
 
         // Gate/cancel/message/acknowledge: control surface of the local provider.
         // These depend on provider-native approval/interrupt capabilities which must be
         // validated in Phase 0; report as unsupported until proven.
-        notes.Add("gate: awaiting provider-native approval gate validation");
-        notes.Add("cancel: cancellation requests are not guaranteed stops");
-        notes.Add("message: intercom via authenticated provider adapter");
-        notes.Add("acknowledge: acknowledgement semantics to be validated");
+        notes.Add("gate: provider-native approval gate not yet validated (Phase 0)");
+        notes.Add("cancel: cancellation requests are not guaranteed stops or rollbacks");
+        notes.Add("message: intercom via authenticated provider adapter not yet implemented");
+        notes.Add("acknowledge: acknowledgement semantics not yet validated");
 
         _healthy = cliAvailable;
         _healthNote = string.Join("; ", notes);
-        Capabilities = caps;
 
         return Task.FromResult(new ProviderHealth
         {
-            Healthy = _healthy,
+            Healthy = cliAvailable,
             Note = _healthNote,
-            Capabilities = caps,
+            Capabilities = Capabilities,
             ProbedAt = DateTimeOffset.UtcNow
         });
     }
 
     public Task<IReadOnlyList<ProviderOperation>> ListOperationsAsync(CancellationToken ct = default)
     {
+        var cliAvailable = IsClaudeCliAvailable(default);
+
         return Task.FromResult<IReadOnlyList<ProviderOperation>>(new List<ProviderOperation>
         {
             new() { Name = "observe", Supported = true },
-            new() { Name = "start_resume", Supported = Capabilities.HasFlag(ProviderCapability.StartResume),
-                UnsupportedReason = Capabilities.HasFlag(ProviderCapability.StartResume) ? null : "Claude CLI not available" },
+            new() { Name = "start_resume", Supported = false,
+                UnsupportedReason = cliAvailable
+                    ? "Claude CLI present but start/resume not yet implemented (Phase 0 deferred)"
+                    : "Claude CLI not available on PATH" },
             new() { Name = "gate", Supported = false,
                 UnsupportedReason = "provider-native approval gate not yet validated (Phase 0)" },
             new() { Name = "cancel", Supported = false,

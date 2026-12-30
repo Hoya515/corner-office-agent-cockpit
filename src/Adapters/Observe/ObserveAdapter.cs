@@ -8,6 +8,11 @@ using CornerOffice.Cockpit.Shared.Models;
 /// Agents Observe telemetry adapter (read-only). Observation is explicitly not control;
 /// this adapter reads telemetry via supported REST/WebSocket contracts and never writes
 /// directly to upstream observe.db. The upstream version/commit is pinned.
+///
+/// Capabilities are advertised only when the adapter is actually configured with an
+/// observe.db path or API base URL. When unconfigured, no telemetry capabilities are
+/// advertised and read-events is unsupported with an explanation — the adapter never
+/// reports success or an empty feed as if it were functional.
 /// </summary>
 public sealed class ObserveAdapter : IProviderAdapter
 {
@@ -15,12 +20,6 @@ public sealed class ObserveAdapter : IProviderAdapter
     public string Version => PinnedVersion; // set during Phase 0 validation
 
     private const string PinnedVersion = "unpinned";
-    public ProviderCapability Capabilities => ProviderCapability.Observe;
-    public bool Healthy => _healthy;
-    public string? HealthNote => _healthNote;
-
-    private bool _healthy;
-    private string? _healthNote;
     private readonly string? _observeDbPath;
     private readonly string? _apiBaseUrl;
 
@@ -30,24 +29,35 @@ public sealed class ObserveAdapter : IProviderAdapter
         _apiBaseUrl = apiBaseUrl;
     }
 
+    public ProviderCapability Capabilities =>
+        IsConfigured ? ProviderCapability.Observe : ProviderCapability.None;
+
+    public bool Healthy => _healthy;
+    public string? HealthNote => _healthNote;
+
+    private bool _healthy;
+    private string? _healthNote;
+
+    private bool IsConfigured =>
+        !string.IsNullOrEmpty(_observeDbPath) || !string.IsNullOrEmpty(_apiBaseUrl);
+
     public async Task<ProviderHealth> ProbeHealthAsync(CancellationToken ct = default)
     {
-        // Phase 0 validation: determine whether the observe layer is reachable.
         bool healthy;
         string note;
 
-        if (!string.IsNullOrEmpty(_apiBaseUrl))
+        if (!IsConfigured)
+        {
+            healthy = false;
+            note = "Agents Observe adapter is not configured: no observe.db path or API base URL provided; telemetry unavailable.";
+        }
+        else if (!string.IsNullOrEmpty(_apiBaseUrl))
         {
             (healthy, note) = await ProbeApiAsync(ct);
         }
-        else if (!string.IsNullOrEmpty(_observeDbPath))
-        {
-            (healthy, note) = ProbeDbPath(_observeDbPath);
-        }
         else
         {
-            healthy = false;
-            note = "No observe.db path or API base URL configured; telemetry read-only.";
+            (healthy, note) = ProbeDbPath(_observeDbPath!);
         }
 
         _healthy = healthy;
@@ -57,8 +67,23 @@ public sealed class ObserveAdapter : IProviderAdapter
 
     public Task<IReadOnlyList<ProviderOperation>> ListOperationsAsync(CancellationToken ct = default)
     {
-        // Telemetry adapter: observe is read-only; no control operations supported.
-        var ops = new List<ProviderOperation>
+        if (!IsConfigured)
+        {
+            // Not configured: no operations available.
+            var ops = new List<ProviderOperation>
+            {
+                new() { Name = "read_events", Supported = false, UnsupportedReason = "Agents Observe not configured; provide observe.db path or API base URL" },
+                new() { Name = "start_resume", Supported = false, UnsupportedReason = "telemetry-only adapter; no control surface" },
+                new() { Name = "gate", Supported = false, UnsupportedReason = "telemetry-only adapter; no control surface" },
+                new() { Name = "cancel", Supported = false, UnsupportedReason = "telemetry-only adapter; no control surface" },
+                new() { Name = "message", Supported = false, UnsupportedReason = "telemetry-only adapter; no control surface" },
+                new() { Name = "acknowledge", Supported = false, UnsupportedReason = "telemetry-only adapter; no control surface" },
+            };
+            return Task.FromResult<IReadOnlyList<ProviderOperation>>(ops);
+        }
+
+        // Configured: read_events is available, control operations are not.
+        var configuredOps = new List<ProviderOperation>
         {
             new() { Name = "read_events", Supported = true },
             new() { Name = "start_resume", Supported = false, UnsupportedReason = "telemetry-only adapter; no control surface" },
@@ -67,13 +92,15 @@ public sealed class ObserveAdapter : IProviderAdapter
             new() { Name = "message", Supported = false, UnsupportedReason = "telemetry-only adapter; no control surface" },
             new() { Name = "acknowledge", Supported = false, UnsupportedReason = "telemetry-only adapter; no control surface" },
         };
-        return Task.FromResult<IReadOnlyList<ProviderOperation>>(ops);
+        return Task.FromResult<IReadOnlyList<ProviderOperation>>(configuredOps);
     }
 
     public Task<IReadOnlyList<EventDto>> ReadEventsAsync(string sessionId, long afterCursor,
         CancellationToken ct = default)
     {
-        // Read-only telemetry. Return empty when not configured; never write to observe.db.
+        // Not yet implemented against a real observe.db or API. Return empty and let
+        // the caller check Capabilities/HealthNote before treating an empty feed as
+        // meaningful telemetry.
         return Task.FromResult<IReadOnlyList<EventDto>>(Array.Empty<EventDto>());
     }
 
@@ -83,7 +110,9 @@ public sealed class ObserveAdapter : IProviderAdapter
         {
             if (!System.IO.File.Exists(path))
                 return (false, $"Observe database not found at {path}");
-            return (true, $"Observe database present at {path} (read-only)");
+            // File existence is only a first check; Phase 0 must validate the schema
+            // and read access before advertising observe as healthy.
+            return (false, $"Observe database file exists at {path} but schema/read access not yet validated (Phase 0 pending).");
         }
         catch (Exception ex)
         {

@@ -25,12 +25,13 @@ VALUES ('session-1', 'employee-1', 'project-1');
     }
 
     [Fact]
-    public async Task Append_and_read_since_round_trips()
+    public async Task Append_assigns_server_cursor_and_read_since_round_trips()
     {
         using var db = _fixture.CreateDatabase();
         var store = new EventStore(db);
         await SeedParentRecords(db);
 
+        // Caller-supplied cursor (0) is ignored; server assigns starting at 1.
         await store.AppendAsync(new Event
         {
             EventId = "evt-1",
@@ -40,7 +41,7 @@ VALUES ('session-1', 'employee-1', 'project-1');
             Type = "tool_call",
             Payload = "{\"tool\":\"read\"}",
             OccurredAt = DateTimeOffset.UtcNow,
-            Cursor = 1,
+            Cursor = 0,
         });
         await store.AppendAsync(new Event
         {
@@ -51,13 +52,15 @@ VALUES ('session-1', 'employee-1', 'project-1');
             Type = "file_edit",
             Payload = "{\"file\":\"x.cs\"}",
             OccurredAt = DateTimeOffset.UtcNow,
-            Cursor = 2,
+            Cursor = 0,
         });
 
         var events = await store.ReadSinceAsync("session-1", 0);
         Assert.Equal(2, events.Count);
         Assert.Equal("evt-1", events[0].EventId);
         Assert.Equal("evt-2", events[1].EventId);
+        Assert.Equal(1, events[0].Cursor);
+        Assert.Equal(2, events[1].Cursor);
     }
 
     [Fact]
@@ -74,7 +77,7 @@ VALUES ('session-1', 'employee-1', 'project-1');
             EmployeeId = "employee-1",
             ProjectId = "project-1",
             Type = "tool_call",
-            Cursor = 1,
+            Cursor = 0,
         });
         await store.AppendAsync(new Event
         {
@@ -83,12 +86,14 @@ VALUES ('session-1', 'employee-1', 'project-1');
             EmployeeId = "employee-1",
             ProjectId = "project-1",
             Type = "file_edit",
-            Cursor = 2,
+            Cursor = 0,
         });
 
+        // Read after cursor 1: evt-1 (cursor 1) is excluded, evt-2 (cursor 2) included.
         var events = await store.ReadSinceAsync("session-1", 1);
         Assert.Single(events);
         Assert.Equal("evt-2", events[0].EventId);
+        Assert.Equal(2, events[0].Cursor);
     }
 
     [Fact]
@@ -115,7 +120,7 @@ VALUES ('session-1', 'employee-1', 'project-1');
             EmployeeId = "employee-1",
             ProjectId = "project-1",
             Type = "tool_call",
-            Cursor = 5,
+            Cursor = 0,
         });
         await store.AppendAsync(new Event
         {
@@ -124,11 +129,11 @@ VALUES ('session-1', 'employee-1', 'project-1');
             EmployeeId = "employee-1",
             ProjectId = "project-1",
             Type = "file_edit",
-            Cursor = 12,
+            Cursor = 0,
         });
 
         var cursor = await store.GetCursorAsync("session-1");
-        Assert.Equal(12, cursor);
+        Assert.Equal(2, cursor);
     }
 
     [Fact]
@@ -139,5 +144,75 @@ VALUES ('session-1', 'employee-1', 'project-1');
 
         var cursor = await store.GetCursorAsync("empty-session");
         Assert.Equal(0, cursor);
+    }
+
+    [Fact]
+    public async Task Duplicate_event_id_is_deduplicated()
+    {
+        using var db = _fixture.CreateDatabase();
+        var store = new EventStore(db);
+        await SeedParentRecords(db);
+
+        await store.AppendAsync(new Event
+        {
+            EventId = "evt-dup",
+            SessionId = "session-1",
+            EmployeeId = "employee-1",
+            ProjectId = "project-1",
+            Type = "tool_call",
+            Cursor = 0,
+        });
+        await store.AppendAsync(new Event
+        {
+            EventId = "evt-dup",
+            SessionId = "session-1",
+            EmployeeId = "employee-1",
+            ProjectId = "project-1",
+            Type = "file_edit",
+            Cursor = 0,
+        });
+
+        var events = await store.ReadSinceAsync("session-1", 0);
+        Assert.Single(events);
+        Assert.Equal("evt-dup", events[0].EventId);
+    }
+
+    [Fact]
+    public async Task Late_event_gets_higher_cursor_and_is_not_missed()
+    {
+        using var db = _fixture.CreateDatabase();
+        var store = new EventStore(db);
+        await SeedParentRecords(db);
+
+        await store.AppendAsync(new Event
+        {
+            EventId = "evt-early",
+            SessionId = "session-1",
+            EmployeeId = "employee-1",
+            ProjectId = "project-1",
+            Type = "tool_call",
+            Cursor = 0,
+        });
+
+        var cursorAfterFirst = await store.GetCursorAsync("session-1");
+
+        // A late event appended later gets a higher cursor.
+        await store.AppendAsync(new Event
+        {
+            EventId = "evt-late",
+            SessionId = "session-1",
+            EmployeeId = "employee-1",
+            ProjectId = "project-1",
+            Type = "file_edit",
+            Cursor = 0,
+        });
+
+        var cursorAfterSecond = await store.GetCursorAsync("session-1");
+        Assert.True(cursorAfterSecond > cursorAfterFirst);
+
+        // Reading after the first cursor still returns the late event.
+        var events = await store.ReadSinceAsync("session-1", cursorAfterFirst);
+        Assert.Single(events);
+        Assert.Equal("evt-late", events[0].EventId);
     }
 }

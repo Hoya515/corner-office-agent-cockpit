@@ -189,17 +189,25 @@ WHERE 1=1";
     public async Task<bool> IsStaleAsync(string approvalId,
         CancellationToken ct = default)
     {
-        // An approval is stale if a newer revision fingerprint exists for the same
-        // target (target_type + target_id). Newer revisions invalidate stale approvals.
+        // Fail closed: an unknown approval ID is treated as stale so that no
+        // dispatch acts on a nonexistent request.
+        var approval = await GetApprovalAsync(approvalId, ct);
+        if (approval is null)
+            return true;
+
+        // An approval is stale if another request for the same target has a
+        // different (newer) revision fingerprint. Newer revisions invalidate
+        // stale approvals regardless of which request came later.
         using var cmd = _db.Connection.CreateCommand();
         cmd.CommandText = @"
 SELECT COUNT(*)
 FROM approval_requests
-WHERE target_type = (SELECT target_type FROM approval_requests WHERE approval_id = @id)
-  AND target_id = (SELECT target_id FROM approval_requests WHERE approval_id = @id)
-  AND target_revision_fingerprint <> (SELECT target_revision_fingerprint FROM approval_requests WHERE approval_id = @id)
-  AND requested_at > (SELECT requested_at FROM approval_requests WHERE approval_id = @id)";
-        cmd.Parameters.AddWithValue("@id", approvalId);
+WHERE target_type = @targetType
+  AND target_id = @targetId
+  AND target_revision_fingerprint <> @targetRevisionFingerprint";
+        cmd.Parameters.AddWithValue("@targetType", approval.TargetType);
+        cmd.Parameters.AddWithValue("@targetId", approval.TargetId);
+        cmd.Parameters.AddWithValue("@targetRevisionFingerprint", approval.TargetRevisionFingerprint);
 
         var count = Convert.ToInt64(await cmd.ExecuteScalarAsync(ct));
         return count > 0;

@@ -151,6 +151,11 @@ CREATE TABLE IF NOT EXISTS commands (
     expires_at TEXT NOT NULL,
     preconditions TEXT,
     is_idempotent INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL DEFAULT 'pending',
+    claimed_by TEXT,
+    claimed_at TEXT,
+    completed_at TEXT,
+    outcome TEXT,
     created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 

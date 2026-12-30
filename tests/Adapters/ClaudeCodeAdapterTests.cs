@@ -13,8 +13,8 @@ public class ClaudeCodeAdapterTests
 
         Assert.Equal("Claude Code", adapter.ProviderName);
         Assert.Equal("local", adapter.Version);
+        // Only Observe is implemented; StartResume is intentionally not advertised.
         Assert.Equal(ProviderCapability.Observe, adapter.Capabilities);
-        Assert.False(adapter.Healthy); // Claude CLI not available in test env
     }
 
     [Fact]
@@ -24,13 +24,15 @@ public class ClaudeCodeAdapterTests
 
         var health = await adapter.ProbeHealthAsync();
 
-        Assert.True(health.Capabilities.HasFlag(ProviderCapability.Observe));
+        Assert.Equal(ProviderCapability.Observe, health.Capabilities);
         Assert.NotNull(health.Note);
         Assert.Contains("observe", health.Note);
+        // Healthy reflects whether the Claude CLI is present in this environment.
+        Assert.Equal(IsClaudeCliAvailable(), health.Healthy);
     }
 
     [Fact]
-    public async Task List_operations_reports_start_resume_unsupported_without_cli()
+    public async Task List_operations_reports_start_resume_unsupported()
     {
         var adapter = new ClaudeCodeAdapter();
 
@@ -41,7 +43,8 @@ public class ClaudeCodeAdapterTests
 
         var startResume = Assert.Single(ops, o => o.Name == "start_resume");
         Assert.False(startResume.Supported);
-        Assert.Contains("Claude CLI not available", startResume.UnsupportedReason);
+        Assert.NotNull(startResume.UnsupportedReason);
+        Assert.Contains("not yet implemented", startResume.UnsupportedReason);
 
         var gate = Assert.Single(ops, o => o.Name == "gate");
         Assert.False(gate.Supported);
@@ -60,5 +63,29 @@ public class ClaudeCodeAdapterTests
         var events = await adapter.ReadEventsAsync("session-1", 0);
 
         Assert.Empty(events);
+    }
+
+    private static bool IsClaudeCliAvailable()
+    {
+        try
+        {
+            var psi = new System.Diagnostics.ProcessStartInfo
+            {
+                FileName = "claude",
+                ArgumentList = { "--version" },
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false,
+                CreateNoWindow = true,
+            };
+            using var proc = System.Diagnostics.Process.Start(psi);
+            if (proc == null) return false;
+            var exited = proc.WaitForExit(5000);
+            return exited && proc.ExitCode == 0;
+        }
+        catch
+        {
+            return false;
+        }
     }
 }

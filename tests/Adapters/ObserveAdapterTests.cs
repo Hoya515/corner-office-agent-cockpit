@@ -7,61 +7,71 @@ namespace CornerOffice.Cockpit.Tests.Adapters;
 public class ObserveAdapterTests
 {
     [Fact]
-    public void Properties_expose_correct_provider_metadata()
+    public void Unconfigured_adapter_advertises_no_capabilities()
     {
         var adapter = new ObserveAdapter();
 
         Assert.Equal("Agents Observe", adapter.ProviderName);
         Assert.Equal("unpinned", adapter.Version);
-        Assert.Equal(ProviderCapability.Observe, adapter.Capabilities);
+        Assert.Equal(ProviderCapability.None, adapter.Capabilities);
         Assert.False(adapter.Healthy);
     }
 
     [Fact]
-    public async Task List_operations_only_supports_read_events()
+    public void Configured_adapter_advertises_observe_only()
+    {
+        var adapter = new ObserveAdapter(observeDbPath: "/tmp/observe.db");
+
+        Assert.Equal(ProviderCapability.Observe, adapter.Capabilities);
+    }
+
+    [Fact]
+    public async Task Unconfigured_read_events_is_unsupported_with_explanation()
     {
         var adapter = new ObserveAdapter();
 
         var ops = await adapter.ListOperationsAsync();
 
         var readEvents = Assert.Single(ops, o => o.Name == "read_events");
-        Assert.True(readEvents.Supported);
+        Assert.False(readEvents.Supported);
+        Assert.Contains("not configured", readEvents.UnsupportedReason);
 
         foreach (var op in ops)
         {
-            if (op.Name != "read_events")
-            {
-                Assert.False(op.Supported);
-                Assert.NotNull(op.UnsupportedReason);
-            }
+            Assert.False(op.Supported);
+            Assert.NotNull(op.UnsupportedReason);
         }
     }
 
     [Fact]
-    public async Task Probe_health_with_no_configuration_reports_unhealthy()
+    public async Task Probe_health_unconfigured_reports_unhealthy()
     {
         var adapter = new ObserveAdapter();
 
         var health = await adapter.ProbeHealthAsync();
 
         Assert.False(health.Healthy);
-        Assert.Contains("No observe.db path or API base URL configured", health.Note);
-        Assert.Equal(ProviderCapability.Observe, health.Capabilities);
+        Assert.Equal(ProviderCapability.None, health.Capabilities);
+        Assert.Contains("not configured", health.Note);
     }
 
     [Fact]
-    public async Task Probe_health_with_missing_db_path_reports_unhealthy()
+    public async Task Probe_health_with_nonexistent_db_reports_unhealthy()
     {
         var adapter = new ObserveAdapter(observeDbPath: "/nonexistent/observe.db");
 
         var health = await adapter.ProbeHealthAsync();
 
+        // The adapter is configured (has a db path), so it advertises Observe
+        // capability; health is false because the file doesn't exist. Capabilities
+        // and health are separate concerns.
+        Assert.Equal(ProviderCapability.Observe, health.Capabilities);
         Assert.False(health.Healthy);
         Assert.Contains("Observe database not found", health.Note);
     }
 
     [Fact]
-    public async Task Read_events_returns_empty_when_not_configured()
+    public async Task Read_events_returns_empty_when_not_implemented()
     {
         var adapter = new ObserveAdapter();
 

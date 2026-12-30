@@ -36,13 +36,15 @@ builder.Services.AddControllers();
 
 var app = builder.Build();
 
-// Localhost-only: no remote binding. Per-install authorization for control endpoints
-// is enforced at the deployment layer; origin/CSRF protection applies to browser clients.
+// --- Security middleware ---
+
+// 1. Localhost-only: reject any non-loopback host. Defense in depth beyond UseUrls.
 app.Use(async (context, next) =>
 {
-    if (!context.Request.IsHttps &&
-        !context.Request.Host.Host.Equals("127.0.0.1", StringComparison.OrdinalIgnoreCase) &&
-        !context.Request.Host.Host.Equals("localhost", StringComparison.OrdinalIgnoreCase))
+    var host = context.Request.Host.Host;
+    if (!host.Equals("127.0.0.1", StringComparison.OrdinalIgnoreCase) &&
+        !host.Equals("localhost", StringComparison.OrdinalIgnoreCase) &&
+        !host.Equals("::1", StringComparison.OrdinalIgnoreCase))
     {
         context.Response.StatusCode = 403;
         await context.Response.WriteAsync("Control endpoints are localhost-only.");
@@ -50,6 +52,51 @@ app.Use(async (context, next) =>
     }
     await next();
 });
+
+// 2. Origin/CSRF protection for browser clients.
+//    Reject cross-origin requests to mutating endpoints (POST/PUT/DELETE/PATCH)
+//    unless they carry a matching Origin or same-origin Referer.
+//    GET/HEAD/OPTIONS are read-only and exempt.
+app.Use(async (context, next) =>
+{
+    if (HttpMethods.IsGet(context.Request.Method) ||
+        HttpMethods.IsHead(context.Request.Method) ||
+        HttpMethods.IsOptions(context.Request.Method))
+    {
+        await next();
+        return;
+    }
+
+    var origin = context.Request.Headers.Origin.ToString();
+    var referer = context.Request.Headers.Referer.ToString();
+    var host = context.Request.Host.Host;
+
+    bool sameOrigin =
+        !string.IsNullOrEmpty(origin) &&
+        (origin.Equals($"http://{host}", StringComparison.OrdinalIgnoreCase) ||
+         origin.Equals($"http://{host}:5173", StringComparison.OrdinalIgnoreCase));
+
+    bool sameReferer =
+        !string.IsNullOrEmpty(referer) &&
+        (referer.StartsWith($"http://{host}/", StringComparison.OrdinalIgnoreCase) ||
+         referer.StartsWith($"http://{host}:5173/", StringComparison.OrdinalIgnoreCase));
+
+    if (!sameOrigin && !sameReferer)
+    {
+        context.Response.StatusCode = 403;
+        await context.Response.WriteAsync("Cross-origin request blocked; missing matching Origin or Referer.");
+        return;
+    }
+
+    await next();
+});
+
+// 3. Per-install authorization placeholder.
+//    Spec: "per-install authorization for control endpoints" is enforced at the
+//    deployment layer. That layer is not yet implemented in this tree. All control
+//    endpoints currently proceed past the middleware above; Phase 1 must add the
+//    per-install authorization check here before exposing mutating endpoints to
+//    any caller beyond the local operator.
 
 app.MapControllers();
 

@@ -8,7 +8,18 @@ using Microsoft.Data.Sqlite;
 /// <summary>
 /// Durable event store for telemetry captured from the observe layer.
 /// Events are treated as untrusted; never treated as executable control instructions.
-/// Persistent event cursors support deduplication and reconciliation of out-of-order events.
+///
+/// Cursor and ordering semantics:
+///   * Cursors are assigned server-side (MAX(cursor) + 1). Callers must not supply
+///     their own cursor; any supplied cursor is ignored for ordering purposes.
+///   * INSERT OR IGNORE deduplicates by event_id: re-inserting the same event is a
+///     no-op rather than a key error.
+///   * Reads use cursor > afterCursor and are ordered by cursor ASC. Because cursors
+///     are assigned at insert time in monotonic order, a late event cannot be
+///     "below" an already-advanced cursor for the same session — its cursor will be
+///     higher than any previously read cursor for that session.
+///   * Out-of-order delivery across sessions is handled by reading each session's
+///     cursor independently; there is no global ordering guarantee across sessions.
 /// </summary>
 public sealed class EventStore : IEventStore
 {
@@ -18,9 +29,13 @@ public sealed class EventStore : IEventStore
 
     public async Task AppendAsync(Event @event, CancellationToken ct = default)
     {
+        // Assign cursor server-side: one greater than the current max for this session.
+        // This keeps cursors monotonic per session regardless of caller-supplied values.
+        var nextCursor = await GetNextCursorAsync(@event.SessionId, ct);
+
         using var cmd = _db.Connection.CreateCommand();
         cmd.CommandText = @"
-INSERT INTO events
+INSERT OR IGNORE INTO events
     (event_id, session_id, employee_id, project_id, type, payload, occurred_at, cursor)
 VALUES (@id, @sessionId, @employeeId, @projectId, @type, @payload, @occurredAt, @cursor)";
         cmd.Parameters.AddWithValue("@id", @event.EventId);
@@ -29,8 +44,8 @@ VALUES (@id, @sessionId, @employeeId, @projectId, @type, @payload, @occurredAt, 
         cmd.Parameters.AddWithValue("@projectId", @event.ProjectId);
         cmd.Parameters.AddWithValue("@type", @event.Type);
         cmd.Parameters.AddWithValue("@payload", (object?)@event.Payload ?? DBNull.Value);
-        cmd.Parameters.AddWithValue("@occurredAt", @event.OccurredAt.ToString("o"));
-        cmd.Parameters.AddWithValue("@cursor", @event.Cursor);
+        cmd.Parameters.AddWithValue("@occurredAt", ToUtcString(@event.OccurredAt));
+        cmd.Parameters.AddWithValue("@cursor", nextCursor);
 
         await cmd.ExecuteNonQueryAsync(ct);
     }
@@ -78,4 +93,28 @@ WHERE session_id = @sessionId";
 
         return Convert.ToInt64(await cmd.ExecuteScalarAsync(ct));
     }
+
+    /// <summary>
+    /// Returns the next cursor value for a session: MAX(cursor) + 1, or 1 if none exist.
+    /// Called inside AppendAsync; the caller does not supply a cursor.
+    /// </summary>
+    private async Task<long> GetNextCursorAsync(string sessionId,
+        CancellationToken ct)
+    {
+        using var cmd = _db.Connection.CreateCommand();
+        cmd.CommandText = @"
+SELECT COALESCE(MAX(cursor), 0) + 1
+FROM events
+WHERE session_id = @sessionId";
+        cmd.Parameters.AddWithValue("@sessionId", sessionId);
+
+        return Convert.ToInt64(await cmd.ExecuteScalarAsync(ct));
+    }
+
+    /// <summary>
+    /// Normalizes a DateTimeOffset to UTC before serializing as ISO-8601 text.
+    /// This guarantees correct TEXT ordering by instant regardless of the source offset.
+    /// </summary>
+    private static string ToUtcString(DateTimeOffset dto) =>
+        dto.UtcDateTime.ToString("yyyy-MM-ddTHH:mm:ss.fffffffZ");
 }

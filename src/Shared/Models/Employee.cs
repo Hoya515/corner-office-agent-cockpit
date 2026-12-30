@@ -164,6 +164,13 @@ public sealed class Command
     public string? Preconditions { get; init; }
     public bool IsIdempotent { get; init; }
     public DateTimeOffset CreatedAt { get; init; } = DateTimeOffset.UtcNow;
+
+    // Claim/lease state (populated when read from the queue after claim)
+    public string Status { get; init; } = "pending";
+    public string? ClaimedBy { get; init; }
+    public DateTimeOffset? ClaimedAt { get; init; }
+    public DateTimeOffset? CompletedAt { get; init; }
+    public string? Outcome { get; init; }
 }
 
 /// <summary>
