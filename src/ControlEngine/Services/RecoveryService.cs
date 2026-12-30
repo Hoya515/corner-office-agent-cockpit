@@ -134,6 +134,19 @@ WHERE session_id = @sessionId";
     }
 
     /// <summary>
+    /// Recovers commands stuck in dispatched or acknowledged state after a worker
+    /// interruption or restart. Commands in these intermediate states may have had
+    /// their external effect partially performed. Idempotent commands are reset to
+    /// queued (safe to retry); non-idempotent commands are transitioned to uncertain
+    /// (operator review required).
+    /// </summary>
+    public async Task<IReadOnlyList<Command>> RecoverInterruptedCommandsAsync(
+        CancellationToken ct = default)
+    {
+        return await _commandQueue.RecoverInterruptedCommandsAsync(ct);
+    }
+
+    /// <summary>
     /// Safely retries idempotent expired claims. Only commands marked IsIdempotent
     /// are reset to pending and returned. Non-idempotent claims are left untouched
     /// for operator review.
@@ -166,10 +179,10 @@ WHERE session_id = @sessionId";
     }
 
     /// <summary>
-    /// Reconciles uncertain command outcomes after restart. For each pending or
-    /// claimed command, checks whether its preconditions still hold and whether
-    /// the external effect may have already been applied. Returns commands that
-    /// are safe to retry (idempotent) and commands that need operator review
+    /// Reconciles uncertain command outcomes after restart. For each pending,
+    /// claimed, dispatched, or acknowledged command, determines whether its
+    /// external effect may have already been applied. Returns commands that are
+    /// safe to retry (idempotent) and commands that need operator review
     /// (non-idempotent).
     /// </summary>
     public async Task<CommandReconciliationResult> ReconcileAfterRestartAsync(
@@ -177,6 +190,7 @@ WHERE session_id = @sessionId";
     {
         var pending = await _commandQueue.ListPendingAsync(ct);
         var staleClaims = await _commandQueue.ListStaleClaimsAsync(ct);
+        var interrupted = await _commandQueue.RecoverInterruptedCommandsAsync(ct);
 
         var safeToRetry = new List<Command>();
         var needsOperatorReview = new List<Command>();
@@ -193,6 +207,16 @@ WHERE session_id = @sessionId";
         foreach (var cmd in staleClaims)
         {
             // Expired claims: idempotent ones can be retried, non-idempotent need review.
+            if (cmd.IsIdempotent)
+                safeToRetry.Add(cmd);
+            else
+                needsOperatorReview.Add(cmd);
+        }
+
+        foreach (var cmd in interrupted)
+        {
+            // Recovered interrupted commands: idempotent ones are back in queued
+            // (safe to retry), non-idempotent ones are now uncertain (need review).
             if (cmd.IsIdempotent)
                 safeToRetry.Add(cmd);
             else

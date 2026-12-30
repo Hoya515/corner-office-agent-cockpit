@@ -1,0 +1,38 @@
+name: CI
+
+on:
+  push:
+    branches: [main, fix/phase-0-stabilization]
+  pull_request:
+    branches: [main]
+
+env:
+  DOTNET_CLI_TELEMETRY_OPTOUT: 1
+  DOTNET_NOLOGO: true
+
+jobs:
+  build-and-test:
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: .
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 9 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 9.0.x
+
+      - name: Restore dependencies
+        run: dotnet restore CornerOffice.Cockpit.sln
+
+      - name: Build Release
+        run: dotnet build CornerOffice.Cockpit.sln --configuration Release --nologo
+
+      - name: Run test suite (Release)
+        run: dotnet test tests/CornerOffice.Cockpit.Tests.csproj --configuration Release --nologo
+
+      - name: Verify migrations apply cleanly
+        run: dotnet test tests/CornerOffice.Cockpit.Tests.csproj --configuration Release --nologo --filter "FullyQualifiedName~MigrationTests"

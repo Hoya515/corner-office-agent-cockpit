@@ -29,25 +29,102 @@ public sealed class EventStore : IEventStore
 
     public async Task AppendAsync(Event @event, CancellationToken ct = default)
     {
-        // Assign cursor server-side: one greater than the current max for this session.
-        // This keeps cursors monotonic per session regardless of caller-supplied values.
-        var nextCursor = await GetNextCursorAsync(@event.SessionId, ct);
+        // Retry loop: concurrent appends may compute the same cursor for a session.
+        // The UNIQUE index on (session_id, cursor) makes exactly one insert succeed;
+        // the loser rolls back and recomputes from the new MAX(cursor). Cursors stay
+        // unique and monotonic per session under any concurrency.
+        for (var attempt = 0; attempt < 5; attempt++)
+        {
+            using var tx = _db.Connection.BeginTransaction();
+            try
+            {
+                await ValidateAttributionInTransactionAsync(@event, ct, tx);
 
-        using var cmd = _db.Connection.CreateCommand();
-        cmd.CommandText = @"
+                var nextCursor = await GetNextCursorInTransactionAsync(@event.SessionId, ct, tx);
+
+                using var cmd = _db.Connection.CreateCommand();
+                cmd.Transaction = tx;
+                cmd.CommandText = @"
 INSERT OR IGNORE INTO events
     (event_id, session_id, employee_id, project_id, type, payload, occurred_at, cursor)
 VALUES (@id, @sessionId, @employeeId, @projectId, @type, @payload, @occurredAt, @cursor)";
-        cmd.Parameters.AddWithValue("@id", @event.EventId);
-        cmd.Parameters.AddWithValue("@sessionId", @event.SessionId);
-        cmd.Parameters.AddWithValue("@employeeId", @event.EmployeeId);
-        cmd.Parameters.AddWithValue("@projectId", @event.ProjectId);
-        cmd.Parameters.AddWithValue("@type", @event.Type);
-        cmd.Parameters.AddWithValue("@payload", (object?)@event.Payload ?? DBNull.Value);
-        cmd.Parameters.AddWithValue("@occurredAt", ToUtcString(@event.OccurredAt));
-        cmd.Parameters.AddWithValue("@cursor", nextCursor);
+                cmd.Parameters.AddWithValue("@id", @event.EventId);
+                cmd.Parameters.AddWithValue("@sessionId", @event.SessionId);
+                cmd.Parameters.AddWithValue("@employeeId", @event.EmployeeId);
+                cmd.Parameters.AddWithValue("@projectId", @event.ProjectId);
+                cmd.Parameters.AddWithValue("@type", @event.Type);
+                cmd.Parameters.AddWithValue("@payload", (object?)@event.Payload ?? DBNull.Value);
+                cmd.Parameters.AddWithValue("@occurredAt", ToUtcString(@event.OccurredAt));
+                cmd.Parameters.AddWithValue("@cursor", nextCursor);
 
-        await cmd.ExecuteNonQueryAsync(ct);
+                await cmd.ExecuteNonQueryAsync(ct);
+
+                tx.Commit();
+                return;
+            }
+            catch (SqliteException ex) when (IsSqliteConstraint(ex))
+            {
+                // Duplicate cursor from a concurrent append — recompute and retry.
+                tx.Rollback();
+                if (attempt == 4)
+                    throw;
+            }
+            catch
+            {
+                tx.Rollback();
+                throw;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Returns true when the SQLite exception is a constraint violation (error code
+    /// SQLITE_CONSTRAINT = 19), e.g. a duplicate (session_id, cursor) from a
+    /// concurrent append.
+    /// </summary>
+    private static bool IsSqliteConstraint(SqliteException ex) => ex.SqliteErrorCode == 19;
+
+    /// <summary>
+    /// Confirms the session exists and that the event's employee_id and project_id
+    /// match the session's authoritative records. Runs within the caller's open
+    /// transaction (BEGIN IMMEDIATE) so attribution and cursor allocation are
+    /// atomic. Throws ArgumentException when the session is unknown or either
+    /// identity mismatches, rejecting cross-project event attribution fail-closed.
+    /// </summary>
+    private async Task ValidateAttributionInTransactionAsync(Event @event, CancellationToken ct, SqliteTransaction tx)
+    {
+        using var cmd = _db.Connection.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = @"
+SELECT employee_id, project_id
+FROM sessions
+WHERE session_id = @sessionId";
+        cmd.Parameters.AddWithValue("@sessionId", @event.SessionId);
+
+        using var reader = await cmd.ExecuteReaderAsync(ct);
+        if (!await reader.ReadAsync(ct))
+        {
+            throw new ArgumentException(
+                $"Unknown session_id '{@event.SessionId}': cannot attribute event to an unknown session.",
+                nameof(@event.SessionId));
+        }
+
+        var sessionEmployeeId = reader.GetString(0);
+        var sessionProjectId = reader.GetString(1);
+
+        if (!string.Equals(@event.EmployeeId, sessionEmployeeId, StringComparison.Ordinal))
+        {
+            throw new ArgumentException(
+                $"Event employee_id '{@event.EmployeeId}' does not match session '{@event.SessionId}' owner '{sessionEmployeeId}'.",
+                nameof(@event.EmployeeId));
+        }
+
+        if (!string.Equals(@event.ProjectId, sessionProjectId, StringComparison.Ordinal))
+        {
+            throw new ArgumentException(
+                $"Event project_id '{@event.ProjectId}' does not match session '{@event.SessionId}' project '{sessionProjectId}'.",
+                nameof(@event.ProjectId));
+        }
     }
 
     public async Task<IReadOnlyList<Event>> ReadSinceAsync(string sessionId, long afterCursor,
@@ -96,12 +173,14 @@ WHERE session_id = @sessionId";
 
     /// <summary>
     /// Returns the next cursor value for a session: MAX(cursor) + 1, or 1 if none exist.
-    /// Called inside AppendAsync; the caller does not supply a cursor.
+    /// Must be called within an open write transaction (BEGIN IMMEDIATE) so the cursor
+    /// allocation is atomic with the insert that consumes it.
     /// </summary>
-    private async Task<long> GetNextCursorAsync(string sessionId,
-        CancellationToken ct)
+    private async Task<long> GetNextCursorInTransactionAsync(string sessionId,
+        CancellationToken ct, SqliteTransaction tx)
     {
         using var cmd = _db.Connection.CreateCommand();
+        cmd.Transaction = tx;
         cmd.CommandText = @"
 SELECT COALESCE(MAX(cursor), 0) + 1
 FROM events

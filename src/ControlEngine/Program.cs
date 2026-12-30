@@ -24,9 +24,14 @@ builder.Services.AddSingleton<IApprovalStore, ApprovalStore>();
 builder.Services.AddSingleton<IEventStore, EventStore>();
 builder.Services.AddSingleton<ICommandQueue, CommandQueue>();
 
-// Policy engine and scheduler.
-builder.Services.AddSingleton<PermissionPolicy>();
-builder.Services.AddSingleton<Scheduler>();
+// Policy engine and scheduler. A grant store is registered so that
+// PermissionPolicy.EvaluateAsync performs explicit grant verification
+// (fail-closed when no grants are configured) instead of taking the
+// "no grant store" short-circuit path.
+builder.Services.AddSingleton<IGrantStore, ProjectPolicyGrantStore>();
+builder.Services.AddSingleton<PermissionPolicy>(sp =>
+    new PermissionPolicy(sp.GetRequiredService<IGrantStore>()));
+builder.Services.AddSingleton<Scheduler>(sp => new Scheduler(sp.GetRequiredService<OfficeDatabase>()));
 
 // Phase 1: local foundation services.
 builder.Services.AddSingleton<ProjectService>();

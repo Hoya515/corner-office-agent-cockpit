@@ -30,7 +30,15 @@ public sealed class ObserveAdapter : IProviderAdapter
     }
 
     public ProviderCapability Capabilities =>
-        IsConfigured ? ProviderCapability.Observe : ProviderCapability.None;
+        IsConfigured && IsReadEventsImplemented ? ProviderCapability.Observe : ProviderCapability.None;
+
+    /// <summary>
+    /// read_events is not yet implemented against a real observe.db or API.
+    /// Until it is, the adapter cannot actually observe telemetry, so Capabilities
+    /// stays None even when configured. This keeps capability flags, operation
+    /// availability, health, and event-reading results consistent (R2-006).
+    /// </summary>
+    private static bool IsReadEventsImplemented => false;
 
     public bool Healthy => _healthy;
     public string? HealthNote => _healthNote;
@@ -82,10 +90,14 @@ public sealed class ObserveAdapter : IProviderAdapter
             return Task.FromResult<IReadOnlyList<ProviderOperation>>(ops);
         }
 
-        // Configured: read_events is available, control operations are not.
+        // Configured: read_events is NOT yet implemented against a real
+        // observe.db or API. Advertising it as supported would be dishonest
+        // capability reporting — the adapter returns an empty feed which
+        // callers might mistake for real telemetry.
         var configuredOps = new List<ProviderOperation>
         {
-            new() { Name = "read_events", Supported = true },
+            new() { Name = "read_events", Supported = false,
+                UnsupportedReason = "Observe adapter configured but read_events not yet implemented against a real observe.db or API; empty feed is not meaningful telemetry" },
             new() { Name = "start_resume", Supported = false, UnsupportedReason = "telemetry-only adapter; no control surface" },
             new() { Name = "gate", Supported = false, UnsupportedReason = "telemetry-only adapter; no control surface" },
             new() { Name = "cancel", Supported = false, UnsupportedReason = "telemetry-only adapter; no control surface" },

@@ -10,6 +10,17 @@ using Microsoft.Data.Sqlite;
 /// Durable, append-only store for approval requests and boss stamp decisions.
 /// Decisions are recorded separately from dispatch, acknowledgement, and verified outcome.
 /// Disconnected, expired, ambiguous, or stale high-risk approvals fail closed.
+///
+/// P0-QA-003 remediation:
+///   * Maintains an authoritative target_revisions table that stores the current
+///     revision fingerprint for each target (target_type + target_id).
+///   * CreateApprovalAsync updates target_revisions only when the new request's
+///     requested_at is newer than the existing revision, preventing backdated
+///     requests from restoring outdated approval authority.
+///   * IsStaleAsync compares the approval's fingerprint against the authoritative
+///     current revision, removing alphabetical approval ID ordering as a means
+///     of establishing revision authority.
+///   * Ambiguous (empty) revision fingerprints are rejected.
 /// </summary>
 public sealed class ApprovalStore : IApprovalStore
 {
@@ -20,41 +31,119 @@ public sealed class ApprovalStore : IApprovalStore
     public async Task<string> CreateApprovalAsync(ApprovalRequest request,
         CancellationToken ct = default)
     {
+        // Reject ambiguous (empty) revision fingerprints.
+        if (string.IsNullOrWhiteSpace(request.TargetRevisionFingerprint))
+        {
+            throw new ArgumentException(
+                "Target revision fingerprint is required; ambiguous revision information is not allowed.",
+                nameof(request.TargetRevisionFingerprint));
+        }
+
         var id = string.IsNullOrEmpty(request.ApprovalId) ? Guid.NewGuid().ToString("N") : request.ApprovalId;
 
-        using var cmd = _db.Connection.CreateCommand();
-        cmd.CommandText = @"
+        using var tx = _db.Connection.BeginTransaction();
+        try
+        {
+            // Insert the approval request.
+            using var cmd = _db.Connection.CreateCommand();
+            cmd.Transaction = tx;
+            cmd.CommandText = @"
 INSERT INTO approval_requests
     (approval_id, target_type, target_id, target_revision_fingerprint,
      requested_by, description, risk_evidence, requested_at)
 VALUES (@id, @targetType, @targetId, @targetRevisionFingerprint,
         @requestedBy, @description, @riskEvidence, @requestedAt)";
-        cmd.Parameters.AddWithValue("@id", id);
-        cmd.Parameters.AddWithValue("@targetType", request.TargetType);
-        cmd.Parameters.AddWithValue("@targetId", request.TargetId);
-        cmd.Parameters.AddWithValue("@targetRevisionFingerprint", request.TargetRevisionFingerprint);
-        cmd.Parameters.AddWithValue("@requestedBy", string.IsNullOrEmpty(request.RequestedBy) ? (object)DBNull.Value : request.RequestedBy);
-        cmd.Parameters.AddWithValue("@description", (object?)request.Description ?? DBNull.Value);
-        cmd.Parameters.AddWithValue("@riskEvidence", (object?)request.RiskEvidence ?? DBNull.Value);
-        // Normalize to UTC before storing so that lexical TEXT ordering of
-        // requested_at matches instant ordering. Caller-supplied offsets are
-        // not trusted for chronology.
-        cmd.Parameters.AddWithValue("@requestedAt", ToUtcString(request.RequestedAt));
+            cmd.Parameters.AddWithValue("@id", id);
+            cmd.Parameters.AddWithValue("@targetType", request.TargetType);
+            cmd.Parameters.AddWithValue("@targetId", request.TargetId);
+            cmd.Parameters.AddWithValue("@targetRevisionFingerprint", request.TargetRevisionFingerprint);
+            cmd.Parameters.AddWithValue("@requestedBy", string.IsNullOrEmpty(request.RequestedBy) ? (object)DBNull.Value : request.RequestedBy);
+            cmd.Parameters.AddWithValue("@description", (object?)request.Description ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("@riskEvidence", (object?)request.RiskEvidence ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("@requestedAt", ToUtcString(request.RequestedAt));
+            await cmd.ExecuteNonQueryAsync(ct);
 
-        await cmd.ExecuteNonQueryAsync(ct);
-        return id;
+            // Determine the next revision_sequence for this target (independent
+            // of timestamps — establishes authoritative revision state without
+            // relying on requested_at ordering).
+            using var seqCmd = _db.Connection.CreateCommand();
+            seqCmd.Transaction = tx;
+            seqCmd.CommandText = @"
+SELECT COALESCE(MAX(revision_sequence), 0) + 1
+FROM target_revisions
+WHERE target_type = @targetType AND target_id = @targetId";
+            seqCmd.Parameters.AddWithValue("@targetType", request.TargetType);
+            seqCmd.Parameters.AddWithValue("@targetId", request.TargetId);
+            var nextSequence = Convert.ToInt64(await seqCmd.ExecuteScalarAsync(ct));
+
+            // R2-003: Reject ambiguous revision authority. Before upserting,
+            // check whether an existing revision for this target has the same
+            // timestamp but a different fingerprint — that is ambiguous and
+            // must be rejected rather than silently resolved by timestamps.
+            using var conflictCheckCmd = _db.Connection.CreateCommand();
+            conflictCheckCmd.Transaction = tx;
+            conflictCheckCmd.CommandText = @"
+SELECT current_revision_fingerprint
+FROM target_revisions
+WHERE target_type = @targetType
+  AND target_id = @targetId
+  AND updated_at = @requestedAt
+  AND current_revision_fingerprint <> @targetRevisionFingerprint
+LIMIT 1";
+            conflictCheckCmd.Parameters.AddWithValue("@targetType", request.TargetType);
+            conflictCheckCmd.Parameters.AddWithValue("@targetId", request.TargetId);
+            conflictCheckCmd.Parameters.AddWithValue("@requestedAt", ToUtcString(request.RequestedAt));
+            conflictCheckCmd.Parameters.AddWithValue("@targetRevisionFingerprint", request.TargetRevisionFingerprint);
+            var conflictingFingerprint = await conflictCheckCmd.ExecuteScalarAsync(ct);
+            if (conflictingFingerprint is not null && conflictingFingerprint != DBNull.Value)
+            {
+                throw new InvalidOperationException(
+                    $"Ambiguous revision authority for target '{request.TargetType}/{request.TargetId}': " +
+                    $"conflicting fingerprints at identical timestamp '{ToUtcString(request.RequestedAt)}'. " +
+                    "External coordination is required to disambiguate.");
+            }
+
+            // Update the authoritative target revision based on timestamp.
+            // Later timestamp wins; equal timestamps with different fingerprints
+            // are rejected above; equal timestamps with the same fingerprint are
+            // idempotent (no meaningful change).
+            using var upsertCmd = _db.Connection.CreateCommand();
+            upsertCmd.Transaction = tx;
+            upsertCmd.CommandText = @"
+INSERT INTO target_revisions (target_type, target_id, current_revision_fingerprint, updated_at, revision_sequence)
+VALUES (@targetType, @targetId, @targetRevisionFingerprint, @requestedAt, @revisionSequence)
+ON CONFLICT(target_type, target_id) DO UPDATE SET
+    current_revision_fingerprint = @targetRevisionFingerprint,
+    updated_at = @requestedAt,
+    revision_sequence = @revisionSequence
+WHERE excluded.updated_at > target_revisions.updated_at";
+            upsertCmd.Parameters.AddWithValue("@targetType", request.TargetType);
+            upsertCmd.Parameters.AddWithValue("@targetId", request.TargetId);
+            upsertCmd.Parameters.AddWithValue("@targetRevisionFingerprint", request.TargetRevisionFingerprint);
+            upsertCmd.Parameters.AddWithValue("@requestedAt", ToUtcString(request.RequestedAt));
+            upsertCmd.Parameters.AddWithValue("@revisionSequence", nextSequence);
+            await upsertCmd.ExecuteNonQueryAsync(ct);
+
+            tx.Commit();
+            return id;
+        }
+        catch
+        {
+            tx.Rollback();
+            throw;
+        }
     }
-
-    /// <summary>
-    /// Normalizes a DateTimeOffset to UTC before serializing as ISO-8601 text.
-    /// This guarantees correct TEXT ordering by instant regardless of the source offset.
-    /// </summary>
-    private static string ToUtcString(DateTimeOffset dto) =>
-        dto.UtcDateTime.ToString("yyyy-MM-ddTHH:mm:ss.fffffffZ");
 
     public async Task<Decision> RecordDecisionAsync(string approvalId, string actor,
         StampOutcome outcome, string? comment, CancellationToken ct = default)
     {
+        // Fail closed: a boss cannot stamp a stale or unknown approval.
+        if (await IsStaleAsync(approvalId, ct))
+        {
+            throw new InvalidOperationException(
+                $"Approval {approvalId} is stale or unknown; decision rejected.");
+        }
+
         var id = Guid.NewGuid().ToString("N");
 
         using var tx = _db.Connection.BeginTransaction();
@@ -205,45 +294,31 @@ WHERE 1=1";
         if (approval is null)
             return true;
 
-        // The authoritative current revision for a target is the fingerprint of
-        // the LATEST request (by requested_at) for that target. An approval is
-        // stale only if its fingerprint differs from the current one. This
-        // avoids marking every historical request stale when multiple revisions
-        // exist — only requests whose fingerprint is not the current one are
-        // stale.
-        //
-        // Ordering semantics:
-        //   * requested_at is stored as UTC-normalized ISO-8601 text (see
-        //     CreateApprovalAsync), so lexical TEXT ordering matches instant
-        //     ordering regardless of the caller's original offset.
-        //   * approval_id DESC is only a tie-breaker for requests that share
-        //     the exact same UTC instant. It does NOT establish revision order
-        //     — two requests with the same instant but different revisions are
-        //     genuinely ambiguous, and the tie-breaker picks one arbitrarily.
-        //   * Existing stored rows written before this normalization may carry
-        //     non-UTC requested_at values; IsStaleAsync cannot repair them.
-        //
-        // LIMITATION: this compares against stored approval-request fingerprints.
-        // If the external target changes without a new approval request being
-        // created (e.g. a PR gets a new commit), IsStaleAsync cannot detect it.
-        // Dispatch must validate the external target state independently before
-        // acting. See Program.cs — per-install authorization and control
-        // endpoints are not yet enabled (Phase 1).
+        // Reject ambiguous (empty) revision fingerprints.
+        if (string.IsNullOrWhiteSpace(approval.TargetRevisionFingerprint))
+            return true;
+
+        // Get the authoritative current revision fingerprint for this target.
+        // This replaces the previous approach of using alphabetical approval ID
+        // ordering, which was unreliable.
         using var cmd = _db.Connection.CreateCommand();
         cmd.CommandText = @"
-SELECT target_revision_fingerprint
-FROM approval_requests
-WHERE target_type = @targetType
-  AND target_id = @targetId
-ORDER BY requested_at DESC, approval_id DESC
-LIMIT 1";
+SELECT current_revision_fingerprint
+FROM target_revisions
+WHERE target_type = @targetType AND target_id = @targetId";
         cmd.Parameters.AddWithValue("@targetType", approval.TargetType);
         cmd.Parameters.AddWithValue("@targetId", approval.TargetId);
 
         var currentFingerprint = (string?)await cmd.ExecuteScalarAsync(ct);
         if (currentFingerprint is null)
-            return true; // no current revision found — fail closed
+        {
+            // No authoritative revision recorded for this target. The approval
+            // cannot be confirmed as current; fail closed.
+            return true;
+        }
 
+        // The approval is stale only if its fingerprint differs from the
+        // authoritative current revision.
         return !string.Equals(approval.TargetRevisionFingerprint, currentFingerprint,
             StringComparison.Ordinal);
     }
@@ -251,6 +326,14 @@ LIMIT 1";
     public async Task RecordDispatchStatusAsync(string approvalId, string status,
         string? verifiedOutcome, CancellationToken ct = default)
     {
+        // Fail closed: dispatch status cannot be recorded for a stale or
+        // unknown approval.
+        if (await IsStaleAsync(approvalId, ct))
+        {
+            throw new InvalidOperationException(
+                $"Approval {approvalId} is stale or unknown; dispatch status rejected.");
+        }
+
         using var cmd = _db.Connection.CreateCommand();
         cmd.CommandText = @"
 UPDATE decisions
@@ -262,4 +345,11 @@ WHERE approval_id = @id";
 
         await cmd.ExecuteNonQueryAsync(ct);
     }
+
+    /// <summary>
+    /// Normalizes a DateTimeOffset to UTC before serializing as ISO-8601 text.
+    /// This guarantees correct TEXT ordering by instant regardless of the source offset.
+    /// </summary>
+    private static string ToUtcString(DateTimeOffset dto) =>
+        dto.UtcDateTime.ToString("yyyy-MM-ddTHH:mm:ss.fffffffZ");
 }

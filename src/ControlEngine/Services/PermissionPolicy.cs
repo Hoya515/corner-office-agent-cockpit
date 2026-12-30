@@ -10,21 +10,24 @@ using CornerOffice.Cockpit.Shared.Models;
 /// Effective rights = project policy ∩ actual provider permissions; no role may
 /// override a native provider denial. Role presets are not runtime guarantees.
 ///
-/// Layers (all must pass):
-///   1. Provider capability — native provider permissions are authoritative.
-///   2. Role preset — Intern/Associate/Senior/Specialist/TeamLead heuristics.
-///   3. Grant verification (when IGrantStore is provided) — authoritative
-///      project-policy check that the principal is granted the action on scope.
+/// P0-QA-001 remediation:
+///   * An explicit allowlist of recognized actions is enforced. Any action not on
+///     the allowlist is denied immediately, before any role or grant evaluation.
+///   * Authoritative principal and scope grants are required for every
+///     authorization decision. When an IGrantStore is configured, grant
+///     verification is mandatory and synchronous evaluation cannot bypass it.
+///   * Fail closed when permission information is missing, invalid, or
+///     unavailable: unknown actions, unknown roles, empty scopes, missing grants,
+///     and absent grant stores all deny.
+///   * Native provider permission restrictions are preserved and authoritative.
 ///
-/// Fail-closed principles:
-///   * Unknown actions, unknown roles, empty scope are denied.
-///   * Provider denial overrides role permission.
-///   * When IGrantStore is present and returns false, the action is denied
-///     regardless of role preset.
-///   * When IGrantStore is absent (scaffold mode), role-preset scope checks are
-///      heuristic only — they reject generic/wildcard scopes but cannot verify
-///      actual principal assignment. This is explicitly a scaffold until a real
-///      grant store is wired in (Phase 1).
+/// Layers (all must pass):
+///   1. Action allowlist — the action must be a recognized, explicitly permitted
+///      action.
+///   2. Provider capability — native provider permissions are authoritative.
+///   3. Role preset — Intern/Associate/Senior/Specialist/TeamLead heuristics.
+///   4. Grant verification — authoritative project-policy check that the
+///      principal is granted the action on the scope.
 /// </summary>
 public sealed class PermissionPolicy
 {
@@ -36,100 +39,58 @@ public sealed class PermissionPolicy
     }
 
     /// <summary>
-    /// Evaluates whether a role is permitted to perform an action in a given scope,
-    /// given the provider's actual capabilities. Returns the permitted flag and a
-    /// reason explaining the decision.
+    /// Synchronously evaluates whether a role is permitted to perform an action
+    /// in a given scope, given the provider's actual capabilities.
     ///
-    /// NOTE: This overload does not include a principalId. When an IGrantStore is
-    /// configured, grant verification cannot run without a principal. Use
-    /// EvaluateAsync(principalId, ...) for grant-aware evaluation.
+    /// R2-001: The synchronous evaluator CANNOT perform authoritative grant
+    /// verification (it cannot await IGrantStore). Therefore it MUST always
+    /// deny — authorization without authoritative grants is prohibited.
+    /// Use EvaluateAsync for grant-aware evaluation that consults the grant store.
     /// </summary>
     public (bool Permitted, string Reason) Evaluate(Role role, string action,
         string scope, ProviderCapability providerCapabilities)
     {
-        // Scaffold mode: no principalId available for grant lookup. Role presets
-        // are evaluated heuristically; grant verification is skipped and noted.
-        return EvaluateCore(role, action, scope, providerCapabilities, principalId: null,
-            grantAware: false);
+        // R2-001: Synchronous evaluation cannot verify grants. Deny always.
+        return (false,
+            "Synchronous evaluation cannot perform authoritative grant verification; " +
+            "use EvaluateAsync for grant-aware authorization.");
     }
 
     /// <summary>
     /// Grant-aware evaluation. Requires a principalId so the IGrantStore can be
-    /// consulted. If no IGrantStore was provided, fails closed for
-    /// scope-dependent actions.
+    /// consulted. Grant verification is mandatory and cannot be bypassed.
     /// </summary>
     public async Task<(bool Permitted, string Reason)> EvaluateAsync(string principalId,
         Role role, string action, string scope, ProviderCapability providerCapabilities,
         CancellationToken ct = default)
     {
         return await EvaluateCoreAsync(principalId, role, action, scope,
-            providerCapabilities, ct);
-    }
-
-    private (bool Permitted, string Reason) EvaluateCore(Role role, string action,
-        string scope, ProviderCapability providerCapabilities, string? principalId,
-        bool grantAware)
-    {
-        // Reject null/empty action or scope up front: fail closed.
-        if (string.IsNullOrEmpty(action))
-            return (false, "Action is required; empty actions are denied.");
-        if (string.IsNullOrEmpty(scope))
-            return (false, $"Scope is required for action '{action}'; empty scopes are denied.");
-
-        // Native provider permissions are always authoritative and cannot be broadened.
-        var providerRequired = RequiredProviderCapability(action);
-        if (providerRequired != ProviderCapability.None &&
-            !providerCapabilities.HasFlag(providerRequired))
-        {
-            return (false, $"Provider does not support '{action}'; native permission restriction is authoritative.");
-        }
-
-        // Role preset evaluation. Each preset is checked against the actual scope.
-        (bool Permitted, string Reason) roleCheck = role switch
-        {
-            Role.Intern => EvaluateIntern(action, scope),
-            Role.Associate => EvaluateAssociate(action, scope),
-            Role.Senior => EvaluateSenior(action, scope),
-            Role.Specialist => EvaluateSpecialist(action, scope),
-            Role.TeamLead => EvaluateTeamLead(action, scope),
-            _ => (false, $"Unknown role {role}; denied.")
-        };
-
-        if (!roleCheck.Permitted)
-            return roleCheck;
-
-        // Grant verification layer (only when a principal and store are available).
-        if (grantAware && principalId is not null && _grantStore is not null)
-        {
-            // Synchronous wrapper — the store is async, but this path is sync.
-            // Callers needing grant verification should use EvaluateAsync.
-            var grantTask = _grantStore.IsGrantedAsync(principalId, scope, action);
-            grantTask.Wait();
-            if (!grantTask.Result)
-            {
-                return (false, $"No authoritative grant for principal '{principalId}' on scope '{scope}' for action '{action}'; denied.");
-            }
-        }
-        else if (grantAware && _grantStore is null)
-        {
-            // Fail closed: grant-aware evaluation requested but no store configured.
-            return (false, "No grant store configured; scope-dependent action denied (fail closed).");
-        }
-
-        return roleCheck;
+            providerCapabilities, grantRequired: true, ct);
     }
 
     private async Task<(bool Permitted, string Reason)> EvaluateCoreAsync(string principalId,
         Role role, string action, string scope, ProviderCapability providerCapabilities,
-        CancellationToken ct)
+        bool grantRequired, CancellationToken ct)
     {
-        // Reject null/empty action or scope up front: fail closed.
-        if (string.IsNullOrEmpty(action))
-            return (false, "Action is required; empty actions are denied.");
-        if (string.IsNullOrEmpty(scope))
-            return (false, $"Scope is required for action '{action}'; empty scopes are denied.");
+        // Layer 1: Action allowlist — deny any action not explicitly recognized.
+        if (!RecognizedActions.Contains(action))
+        {
+            return (false, $"Action '{action}' is not recognized; denied by action allowlist.");
+        }
 
-        // Native provider permissions are always authoritative and cannot be broadened.
+        // Reject null/empty scope up front: fail closed.
+        if (string.IsNullOrEmpty(scope))
+        {
+            return (false, $"Scope is required for action '{action}'; empty scopes are denied.");
+        }
+
+        // Reject null/empty principal: fail closed — grants require a principal.
+        if (string.IsNullOrEmpty(principalId))
+        {
+            return (false, "Principal is required; authorization denied (fail closed).");
+        }
+
+        // Layer 2: Native provider permissions are always authoritative.
         var providerRequired = RequiredProviderCapability(action);
         if (providerRequired != ProviderCapability.None &&
             !providerCapabilities.HasFlag(providerRequired))
@@ -137,7 +98,7 @@ public sealed class PermissionPolicy
             return (false, $"Provider does not support '{action}'; native permission restriction is authoritative.");
         }
 
-        // Role preset evaluation.
+        // Layer 3: Role preset evaluation.
         (bool Permitted, string Reason) roleCheck = role switch
         {
             Role.Intern => EvaluateIntern(action, scope),
@@ -151,7 +112,7 @@ public sealed class PermissionPolicy
         if (!roleCheck.Permitted)
             return roleCheck;
 
-        // Grant verification layer — authoritative project-policy check.
+        // Layer 4: Grant verification — mandatory authoritative project-policy check.
         if (_grantStore is not null)
         {
             var granted = await _grantStore.IsGrantedAsync(principalId, scope, action, ct);
@@ -160,21 +121,75 @@ public sealed class PermissionPolicy
                 return (false, $"No authoritative grant for principal '{principalId}' on scope '{scope}' for action '{action}'; denied.");
             }
         }
-        else
+        else if (grantRequired)
         {
-            // Fail closed: grant-aware evaluation requested but no store configured.
-            return (false, "No grant store configured; scope-dependent action denied (fail closed).");
+            // Fail closed: grant-aware evaluation required but no store configured.
+            return (false, "No grant store configured; authorization denied (fail closed).");
         }
 
         return roleCheck;
     }
 
     /// <summary>
+    /// Explicit allowlist of recognized actions. Only actions in this set may be
+    /// authorized. This prevents Specialist roles (or any role) from authorizing
+    /// arbitrary or prohibited actions through crafted domain strings or scope
+    /// values.
+    /// </summary>
+    private static readonly HashSet<string> RecognizedActions = new(StringComparer.OrdinalIgnoreCase)
+    {
+        // Read-only / observe actions.
+        "read",
+        "observe",
+        "list",
+        "view",
+
+        // Non-critical write actions.
+        "edit",
+        "test",
+        "update",
+        "build",
+        "review",
+
+        // Sensitive actions requiring a stamp.
+        "export",
+        "sensitive",
+        "credentials",
+
+        // Provider-native control operations.
+        "start_resume",
+        "gate",
+        "cancel",
+        "message",
+        "acknowledge",
+
+        // Destructive / deployment actions requiring a stamp.
+        "deploy",
+        "destroy",
+        "delete",
+        "permission_change",
+
+        // Supervision / delegation actions.
+        "delegate",
+        "supervise",
+        "assign",
+
+        // Structural changes requiring a stamp.
+        "spawn",
+        "restructure",
+        "reassign",
+
+        // Specialist domain actions (registered by domain).
+        "ocr",
+        "export_csv",
+        "camera_capture",
+        "import_json",
+    };
+
+    /// <summary>
     /// Maps an action to the provider capability required to perform it.
     /// Returns None for actions that do not require a specific provider capability,
-    /// but those actions are still subject to role-based scope checks below.
-    /// Unknown actions are not implicitly allowed: they return None here but are
-    /// rejected by the role preset checks (none of the presets list unknown actions).
+    /// but those actions are still subject to role-based scope and grant checks.
     /// </summary>
     private static ProviderCapability RequiredProviderCapability(string action) => action switch
     {
@@ -189,8 +204,9 @@ public sealed class PermissionPolicy
 
     private static (bool Permitted, string Reason) EvaluateIntern(string action, string scope)
     {
-        // Intern: approved read-only tools within assigned scope; mutations need explicit authorization.
-        if (IsReadOnly(action) && IsAssignedScope(scope))
+        // Intern: approved read-only tools within assigned scope; mutations need
+        // explicit authorization.
+        if (IsReadOnly(action) && IsSpecificScope(scope))
             return (true, "Intern: read-only action within assigned scope.");
         if (!IsReadOnly(action))
             return (false, "Intern: mutations require explicit authorization and provider support.");
@@ -199,9 +215,9 @@ public sealed class PermissionPolicy
 
     private static (bool Permitted, string Reason) EvaluateAssociate(string action, string scope)
     {
-        // Associate: policy-allowed edits/tests in non-critical paths; writes outside
-        // preauthorized scope, exports, sensitive actions need a stamp.
-        if (IsNonCriticalWrite(action) && IsPreauthorizedScope(scope))
+        // Associate: policy-allowed edits/tests in non-critical paths; writes
+        // outside preauthorized scope, exports, sensitive actions need a stamp.
+        if (IsNonCriticalWrite(action) && IsSpecificScope(scope))
             return (true, "Associate: non-critical write within preauthorized scope.");
         if (IsExportOrSensitive(action))
             return (false, "Associate: exports and sensitive actions require a stamp.");
@@ -221,19 +237,23 @@ public sealed class PermissionPolicy
 
     private static (bool Permitted, string Reason) EvaluateSpecialist(string action, string scope)
     {
-        // Specialist: one domain; anything outside domain needs a stamp.
-        // Scope must exactly match the specialist's domain; a generic action name
-        // as scope is not sufficient.
-        if (IsWithinDomain(action, scope))
-            return (true, "Specialist: action within domain.");
-        return (false, "Specialist: action outside domain requires a stamp.");
+        // Specialist: one domain only. Scope must exactly match the
+        // specialist's domain ("{action}-domain"). A Specialist may not
+        // authorize arbitrary actions through matching domain strings; the
+        // action itself must be a recognized specialist-domain action and the
+        // scope must be that action's domain.
+        if (!IsSpecialistDomainAction(action))
+            return (false, $"Specialist: action '{action}' is not within any recognized specialist domain.");
+        if (!IsWithinDomain(action, scope))
+            return (false, $"Specialist: scope '{scope}' is not the domain for action '{action}'.");
+        return (true, "Specialist: action within domain.");
     }
 
     private static (bool Permitted, string Reason) EvaluateTeamLead(string action, string scope)
     {
-        // Team Lead: supervises and delegates; structural changes or spawning agents
-        // beyond limits need a stamp.
-        if (IsSupervisionOrDelegation(action) && IsPreauthorizedScope(scope))
+        // Team Lead: supervises and delegates; structural changes or spawning
+        // agents beyond limits need a stamp.
+        if (IsSupervisionOrDelegation(action) && IsSpecificScope(scope))
             return (true, "Team Lead: supervision or delegation within limits.");
         if (IsStructuralChange(action))
             return (false, "Team Lead: structural changes or spawning beyond limits require a stamp.");
@@ -250,27 +270,30 @@ public sealed class PermissionPolicy
         action is "export" or "sensitive" or "credentials";
 
     /// <summary>
-    /// Scope is an assigned, specific scope — not empty, not a wildcard, not the
-    /// action name itself masquerading as a scope.
+    /// Scope is a specific, non-wildcard, non-generic value. The action name
+    /// itself used as scope is rejected.
     /// </summary>
-    private static bool IsAssignedScope(string scope) =>
-        !IsWildcardOrGeneric(scope);
+    private static bool IsSpecificScope(string scope)
+    {
+        if (string.IsNullOrWhiteSpace(scope))
+            return false;
+        var lower = scope.Trim().ToLowerInvariant();
+        return lower is not ("*" or "all" or "any" or "global" or "default" or "none");
+    }
 
-    /// <summary>
-    /// Preauthorized scope: nonempty, specific, and not a generic/wildcard value.
-    /// </summary>
-    private static bool IsPreauthorizedScope(string scope) =>
-        !IsWildcardOrGeneric(scope);
-
-    /// <summary>
-    /// Autonomous project scope: nonempty, specific, identifies a project boundary.
-    /// </summary>
     private static bool IsAutonomousWithinProject(string action, string scope) =>
         (action is "edit" or "test" or "build" or "review") &&
-        !IsWildcardOrGeneric(scope);
+        IsSpecificScope(scope);
 
     private static bool IsDeployOrDestructive(string action) =>
         action is "deploy" or "destroy" or "delete" or "permission_change";
+
+    /// <summary>
+    /// Returns true only for actions that belong to a recognized specialist
+    /// domain. A Specialist may not authorize arbitrary actions.
+    /// </summary>
+    private static bool IsSpecialistDomainAction(string action) =>
+        action is "ocr" or "export_csv" or "camera_capture" or "import_json";
 
     /// <summary>
     /// Specialist domain match: scope must be "{action}-domain" (e.g. "ocr-domain"
@@ -284,17 +307,4 @@ public sealed class PermissionPolicy
 
     private static bool IsStructuralChange(string action) =>
         action is "spawn" or "restructure" or "reassign";
-
-    /// <summary>
-    /// Detects wildcard or generic scope values that should not satisfy a
-    /// specific-scope requirement. The action name itself used as scope is
-    /// treated as generic (e.g. action="deploy", scope="deploy" is rejected).
-    /// </summary>
-    private static bool IsWildcardOrGeneric(string scope)
-    {
-        if (string.IsNullOrWhiteSpace(scope))
-            return true;
-        var lower = scope.Trim().ToLowerInvariant();
-        return lower is "*" or "all" or "any" or "global" or "default" or "none";
-    }
 }
