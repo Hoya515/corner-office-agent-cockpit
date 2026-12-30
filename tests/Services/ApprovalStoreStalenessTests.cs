@@ -251,6 +251,118 @@ public class ApprovalStoreStalenessTests : IClassFixture<DatabaseTestFixture>
     }
 
     [Fact]
+    public async Task Mixed_offsets_sort_by_instant_not_lexical()
+    {
+        using var db = _fixture.CreateDatabase();
+        var store = new ApprovalStore(db);
+
+        // Same instant expressed with different offsets:
+        //   2027-01-15T15:00:00-05:00 = 20:00 UTC (later)
+        //   2027-01-15T20:00:00Z      = 20:00 UTC (same instant)
+        // Use genuinely different instants to test ordering:
+        //   2027-01-15T10:00:00-05:00 = 15:00 UTC (earlier)
+        //   2027-01-15T14:00:00Z      = 14:00 UTC (later)
+        // Lexically, "2027-01-15T14:..." > "2027-01-15T10:...", so without
+        // UTC normalization the 14:00Z string would sort after the
+        // 10:00-05:00 string — but 15:00 UTC is actually later.
+        var earlierOffset = new DateTimeOffset(2027, 1, 15, 10, 0, 0, TimeSpan.FromHours(-5)); // 15:00 UTC
+        var laterZ = new DateTimeOffset(2027, 1, 15, 14, 0, 0, TimeSpan.Zero); // 14:00 UTC
+
+        // Insert the "later lexical but earlier instant" first.
+        await store.CreateApprovalAsync(new ApprovalRequest
+        {
+            ApprovalId = "approval-lexical-later",
+            TargetType = "task",
+            TargetId = "task-1",
+            TargetRevisionFingerprint = "sha-lexical",
+            RequestedAt = earlierOffset,
+            RequestedBy = "employee-1",
+        });
+        await Task.Delay(5);
+        // Insert the "earlier lexical but later instant" second.
+        await store.CreateApprovalAsync(new ApprovalRequest
+        {
+            ApprovalId = "approval-instant-later",
+            TargetType = "task",
+            TargetId = "task-1",
+            TargetRevisionFingerprint = "sha-instant",
+            RequestedAt = laterZ,
+            RequestedBy = "employee-1",
+        });
+
+        // Both are stored as UTC. 15:00 UTC > 14:00 UTC, so
+        // approval-lexical-later (15:00 UTC) is the current revision.
+        var staleLexical = await store.IsStaleAsync("approval-lexical-later");
+        Assert.False(staleLexical, "The 15:00 UTC request is current, not stale.");
+
+        var staleInstant = await store.IsStaleAsync("approval-instant-later");
+        Assert.True(staleInstant, "The 14:00 UTC request is stale (earlier instant).");
+    }
+
+    [Fact]
+    public async Task Equal_utc_timestamps_use_approval_id_tie_breaker()
+    {
+        using var db = _fixture.CreateDatabase();
+        var store = new ApprovalStore(db);
+
+        // Same UTC instant for both requests — genuinely ambiguous chronology.
+        var sameInstant = new DateTimeOffset(2027, 02, 20, 12, 0, 0, TimeSpan.Zero);
+
+        await store.CreateApprovalAsync(new ApprovalRequest
+        {
+            ApprovalId = "approval-aaa",
+            TargetType = "task",
+            TargetId = "task-1",
+            TargetRevisionFingerprint = "sha-aaa",
+            RequestedAt = sameInstant,
+            RequestedBy = "employee-1",
+        });
+        await store.CreateApprovalAsync(new ApprovalRequest
+        {
+            ApprovalId = "approval-zzz",
+            TargetType = "task",
+            TargetId = "task-1",
+            TargetRevisionFingerprint = "sha-zzz",
+            RequestedAt = sameInstant,
+            RequestedBy = "employee-2",
+        });
+
+        // approval_id DESC tie-breaker makes "approval-zzz" the current one.
+        // approval-aaa is stale because its fingerprint differs from current.
+        Assert.True(await store.IsStaleAsync("approval-aaa"));
+        Assert.False(await store.IsStaleAsync("approval-zzz"));
+
+        // DOCUMENTED LIMITATION: the approval_id tie-breaker does not establish
+        // revision order. Two requests with the same instant but different
+        // revisions are genuinely ambiguous; external coordination is needed
+        // to disambiguate.
+    }
+
+    [Fact]
+    public async Task Requested_at_is_stored_as_utc()
+    {
+        using var db = _fixture.CreateDatabase();
+        var store = new ApprovalStore(db);
+
+        var offsetTime = new DateTimeOffset(2027, 3, 1, 8, 0, 0, TimeSpan.FromHours(-5)); // 13:00 UTC
+
+        await store.CreateApprovalAsync(new ApprovalRequest
+        {
+            ApprovalId = "approval-utc",
+            TargetType = "task",
+            TargetId = "task-1",
+            TargetRevisionFingerprint = "sha-utc",
+            RequestedAt = offsetTime,
+            RequestedBy = "employee-1",
+        });
+
+        var approval = await store.GetApprovalAsync("approval-utc");
+        Assert.NotNull(approval);
+        // Stored value should be UTC-normalized, not the original offset.
+        Assert.Equal(new DateTimeOffset(2027, 3, 1, 13, 0, 0, TimeSpan.Zero), approval.RequestedAt);
+    }
+
+    [Fact]
     public async Task Record_dispatch_status_on_unknown_approval_is_no_op()
     {
         using var db = _fixture.CreateDatabase();

@@ -36,11 +36,21 @@ VALUES (@id, @targetType, @targetId, @targetRevisionFingerprint,
         cmd.Parameters.AddWithValue("@requestedBy", string.IsNullOrEmpty(request.RequestedBy) ? (object)DBNull.Value : request.RequestedBy);
         cmd.Parameters.AddWithValue("@description", (object?)request.Description ?? DBNull.Value);
         cmd.Parameters.AddWithValue("@riskEvidence", (object?)request.RiskEvidence ?? DBNull.Value);
-        cmd.Parameters.AddWithValue("@requestedAt", request.RequestedAt.ToString("o"));
+        // Normalize to UTC before storing so that lexical TEXT ordering of
+        // requested_at matches instant ordering. Caller-supplied offsets are
+        // not trusted for chronology.
+        cmd.Parameters.AddWithValue("@requestedAt", ToUtcString(request.RequestedAt));
 
         await cmd.ExecuteNonQueryAsync(ct);
         return id;
     }
+
+    /// <summary>
+    /// Normalizes a DateTimeOffset to UTC before serializing as ISO-8601 text.
+    /// This guarantees correct TEXT ordering by instant regardless of the source offset.
+    /// </summary>
+    private static string ToUtcString(DateTimeOffset dto) =>
+        dto.UtcDateTime.ToString("yyyy-MM-ddTHH:mm:ss.fffffffZ");
 
     public async Task<Decision> RecordDecisionAsync(string approvalId, string actor,
         StampOutcome outcome, string? comment, CancellationToken ct = default)
@@ -201,6 +211,17 @@ WHERE 1=1";
         // avoids marking every historical request stale when multiple revisions
         // exist — only requests whose fingerprint is not the current one are
         // stale.
+        //
+        // Ordering semantics:
+        //   * requested_at is stored as UTC-normalized ISO-8601 text (see
+        //     CreateApprovalAsync), so lexical TEXT ordering matches instant
+        //     ordering regardless of the caller's original offset.
+        //   * approval_id DESC is only a tie-breaker for requests that share
+        //     the exact same UTC instant. It does NOT establish revision order
+        //     — two requests with the same instant but different revisions are
+        //     genuinely ambiguous, and the tie-breaker picks one arbitrarily.
+        //   * Existing stored rows written before this normalization may carry
+        //     non-UTC requested_at values; IsStaleAsync cannot repair them.
         //
         // LIMITATION: this compares against stored approval-request fingerprints.
         // If the external target changes without a new approval request being

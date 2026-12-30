@@ -6,37 +6,54 @@ using CornerOffice.Cockpit.Shared.Models;
 using Microsoft.Data.Sqlite;
 
 /// <summary>
-/// Durable command queue with atomic claim/lease semantics.
+/// Durable command queue with atomic claim/lease semantics and claim-token fencing.
 ///
 /// Commands use unique IDs, expirations, and preconditions.
 /// Retry only safely idempotent operations; reconcile uncertain outcomes before
 /// reissuing. Record decisions separately from dispatch, acknowledgement, and
 /// verified outcome.
 ///
-/// Claim protocol:
+/// Claim protocol with fencing:
 ///   1. ClaimNextDueAsync atomically flips one pending command to claimed,
-///      recording the worker id and claim timestamp. Concurrent callers cannot
-///      claim the same row because the UPDATE's WHERE clause requires status='pending'.
-///   2. The worker dispatches the command and calls CompleteAsync with the outcome.
-///   3. CompleteAsync flips status to completed (or failed) and records the outcome.
+///      recording the worker id, claim timestamp, and a unique claim token.
+///      Concurrent callers cannot claim the same command because the UPDATE's
+///      WHERE clause requires status='pending'. The claim token is returned to
+///      the caller and must be presented on completion.
+///   2. The worker dispatches the command and calls CompleteAsync(commandId,
+///      claimToken, outcome). CompleteAsync requires the claim token to match
+///      the current claim, so a stale attempt (from before a lease expiry and
+///      reclaim) cannot complete a newer claim — even if it uses the same
+///      worker ID.
+///   3. CompleteAsync flips status to completed (or failed) and records the
+///      outcome.
 ///   4. Claims that outlive their lease (claimed_at + leaseTtl) are considered
 ///      potentially abandoned. ReconcileStaleClaimsAsync resets ONLY idempotent
 ///      claims back to pending (safe to retry). Non-idempotent claims are left
-///      in 'claimed' status and must be reconciled by an operator before retry —
-///      the external effect may already have been performed, or the worker may
-///      still be running. A database claim does NOT imply exactly-once external
-///      effects.
+///      in 'claimed' status and must be reconciled by an operator before retry
+///      — the external effect may already have been performed, or the worker
+///      may still be running.
 ///
 /// Concurrency safety:
-///   * ClaimNextDueAsync uses a single atomic UPDATE…WHERE status='pending', so
-///     two workers cannot claim the same command.
-///   * CompleteAsync requires the completing worker to match claimed_by, so a
-///     stale worker cannot complete another worker's command.
+///   * ClaimNextDueAsync uses a single atomic UPDATE…WHERE status='pending',
+///     so two workers cannot claim the same command.
+///   * CompleteAsync requires claim_token to match, so a stale worker cannot
+///     complete another worker's claim, nor its own claim from a previous
+///     attempt after a reclaim.
 ///   * If a slow worker's lease expires and ReconcileStaleClaimsAsync resets an
-///     idempotent command, the slow worker may still complete it afterward — but
-///     CompleteAsync will throw because the command is no longer 'claimed' by
-///     that worker (it's back to 'pending'). The reclaimed command can be claimed
-///     by a new worker; the old worker's completed-at/outcome write is rejected.
+///     idempotent command, the slow worker's old claim token no longer matches,
+///     so its CompleteAsync call throws. The reclaimed command has a new token
+///     and can be completed by the new claimant.
+///
+/// Fencing semantics:
+///   * A database claim token fences against stale completions at the database
+///     layer. It does NOT guarantee exactly-once external effects: a worker may
+///     perform the external effect and crash before calling CompleteAsync, in
+///     which case the command appears unclaimed and may be retried. Callers
+///     must re-check preconditions and external state before dispatching.
+///   * A database fence does NOT prevent overlapping execution — two workers
+///     could both believe they own a command if one crashes after dispatching
+///     but before the claim is recorded as completed. External idempotency keys
+///     or deduplication are needed for exactly-once external effects.
 /// </summary>
 public sealed class CommandQueue : ICommandQueue
 {
@@ -58,9 +75,9 @@ public sealed class CommandQueue : ICommandQueue
         cmd.CommandText = @"
 INSERT INTO commands
     (command_id, target_type, target_id, operation, payload, expires_at,
-     preconditions, is_idempotent, status, created_at)
+     preconditions, is_idempotent, status, claim_token, created_at)
 VALUES (@id, @targetType, @targetId, @operation, @payload, @expiresAt,
-        @preconditions, @isIdempotent, 'pending', @createdAt)";
+        @preconditions, @isIdempotent, 'pending', NULL, @createdAt)";
         cmd.Parameters.AddWithValue("@id", id);
         cmd.Parameters.AddWithValue("@targetType", command.TargetType);
         cmd.Parameters.AddWithValue("@targetId", command.TargetId);
@@ -77,12 +94,14 @@ VALUES (@id, @targetType, @targetId, @operation, @payload, @expiresAt,
 
     /// <summary>
     /// Atomically claims the earliest due, unexpired, unclaimed command.
-    /// Returns null when none is available. The claim is leased for _leaseTtl.
+    /// Returns null when none is available. The claim is leased for _leaseTtl
+    /// and carries a unique claim token that must be presented on completion.
     /// </summary>
     public async Task<Command?> ClaimNextDueAsync(string workerId,
         CancellationToken ct = default)
     {
         var now = ToUtcString(DateTimeOffset.UtcNow);
+        var token = Guid.NewGuid().ToString("N");
 
         // Atomic claim: only one worker can flip a given row from pending to claimed.
         using var cmd = _db.Connection.CreateCommand();
@@ -90,7 +109,8 @@ VALUES (@id, @targetType, @targetId, @operation, @payload, @expiresAt,
 UPDATE commands
 SET status = 'claimed',
     claimed_by = @workerId,
-    claimed_at = @now
+    claimed_at = @now,
+    claim_token = @token
 WHERE command_id = (
     SELECT command_id
     FROM commands
@@ -102,12 +122,13 @@ WHERE command_id = (
   AND status = 'pending';
 SELECT command_id, target_type, target_id, operation, payload, expires_at,
        preconditions, is_idempotent, status, claimed_by, claimed_at,
-       completed_at, outcome, created_at
+       claim_token, completed_at, outcome, created_at
 FROM commands
-WHERE claimed_by = @workerId AND claimed_at = @now AND status = 'claimed';
+WHERE claim_token = @token AND status = 'claimed';
 ";
         cmd.Parameters.AddWithValue("@workerId", workerId);
         cmd.Parameters.AddWithValue("@now", now);
+        cmd.Parameters.AddWithValue("@token", token);
 
         using var reader = await cmd.ExecuteReaderAsync(ct);
         if (!await reader.ReadAsync(ct))
@@ -118,10 +139,13 @@ WHERE claimed_by = @workerId AND claimed_at = @now AND status = 'claimed';
 
     /// <summary>
     /// Marks a claimed command as completed or failed and records the outcome.
-    /// Only the worker that holds the claim may complete it.
-    /// Throws if the command is not claimed by this worker or is no longer claimed.
+    /// Only the worker holding the current claim may complete it, and only with
+    /// the claim token returned by ClaimNextDueAsync for that attempt.
+    /// Throws if the command is not claimed, the token does not match, or the
+    /// command is no longer claimed (e.g. its lease expired and it was
+    /// reclaimed with a different token).
     /// </summary>
-    public async Task CompleteAsync(string commandId, string workerId,
+    public async Task CompleteAsync(string commandId, string claimToken,
         string? outcome, CancellationToken ct = default)
     {
         using var cmd = _db.Connection.CreateCommand();
@@ -131,7 +155,7 @@ SET status = @status,
     completed_at = @now,
     outcome = @outcome
 WHERE command_id = @id
-  AND claimed_by = @workerId
+  AND claim_token = @token
   AND status = 'claimed';
 ";
         var status = string.IsNullOrEmpty(outcome) ? "failed" : "completed";
@@ -139,16 +163,16 @@ WHERE command_id = @id
         cmd.Parameters.AddWithValue("@now", ToUtcString(DateTimeOffset.UtcNow));
         cmd.Parameters.AddWithValue("@outcome", (object?)outcome ?? DBNull.Value);
         cmd.Parameters.AddWithValue("@id", commandId);
-        cmd.Parameters.AddWithValue("@workerId", workerId);
+        cmd.Parameters.AddWithValue("@token", claimToken);
 
         var rowsAffected = await cmd.ExecuteNonQueryAsync(ct);
         if (rowsAffected == 0)
         {
-            // The command was not claimed by this worker, or is no longer in
-            // claimed state (e.g. its lease expired and it was reclaimed or
-            // reset to pending). This is a protocol violation.
+            // The command was not claimed with this token, or is no longer in
+            // claimed state (e.g. its lease expired and it was reclaimed with
+            // a different token). This is a protocol violation.
             throw new InvalidOperationException(
-                $"Command {commandId} is not claimed by worker {workerId} or is no longer in claimed state.");
+                $"Command {commandId} is not claimed with the provided token or is no longer in claimed state.");
         }
     }
 
@@ -158,7 +182,8 @@ WHERE command_id = @id
     /// Safe-retry contract:
     ///   * Idempotent commands (IsIdempotent = 1) are reset to 'pending' and
     ///     returned as safe to retry. Their external effect can be safely
-    ///     repeated or is known to have no side effects.
+    ///     repeated or is known to have no side effects. Their claim token is
+///     cleared so any stale token from the old attempt is invalidated.
     ///   * Non-idempotent commands are LEFT in 'claimed' status and are NOT
     ///     returned. Their external effect may already have been performed
     ///     before the worker crashed, or the worker may still be running.
@@ -180,14 +205,15 @@ WHERE command_id = @id
 UPDATE commands
 SET status = 'pending',
     claimed_by = NULL,
-    claimed_at = NULL
+    claimed_at = NULL,
+    claim_token = NULL
 WHERE status = 'claimed'
   AND claimed_at IS NOT NULL
   AND claimed_at < @leaseExpiry
   AND is_idempotent = 1
 RETURNING command_id, target_type, target_id, operation, payload, expires_at,
           preconditions, is_idempotent, status, claimed_by, claimed_at,
-          completed_at, outcome, created_at;
+          claim_token, completed_at, outcome, created_at;
 ";
         cmd.Parameters.AddWithValue("@leaseExpiry", leaseExpiry);
 
@@ -214,7 +240,7 @@ RETURNING command_id, target_type, target_id, operation, payload, expires_at,
         cmd.CommandText = @"
 SELECT command_id, target_type, target_id, operation, payload, expires_at,
        preconditions, is_idempotent, status, claimed_by, claimed_at,
-       completed_at, outcome, created_at
+       claim_token, completed_at, outcome, created_at
 FROM commands
 WHERE status = 'claimed'
   AND claimed_at IS NOT NULL
@@ -238,7 +264,7 @@ ORDER BY claimed_at ASC";
         cmd.CommandText = @"
 SELECT command_id, target_type, target_id, operation, payload, expires_at,
        preconditions, is_idempotent, status, claimed_by, claimed_at,
-       completed_at, outcome, created_at
+       claim_token, completed_at, outcome, created_at
 FROM commands
 WHERE status = 'pending'
   AND expires_at > @now
@@ -260,7 +286,7 @@ ORDER BY created_at ASC";
         cmd.CommandText = @"
 SELECT command_id, target_type, target_id, operation, payload, expires_at,
        preconditions, is_idempotent, status, claimed_by, claimed_at,
-       completed_at, outcome, created_at
+       claim_token, completed_at, outcome, created_at
 FROM commands
 WHERE status = 'claimed'
 ORDER BY claimed_at ASC";
@@ -288,9 +314,10 @@ ORDER BY claimed_at ASC";
             Status = reader.GetString(8),
             ClaimedBy = reader.IsDBNull(9) ? null : reader.GetString(9),
             ClaimedAt = reader.IsDBNull(10) ? null : DateTimeOffset.Parse(reader.GetString(10)),
-            CompletedAt = reader.IsDBNull(11) ? null : DateTimeOffset.Parse(reader.GetString(11)),
-            Outcome = reader.IsDBNull(12) ? null : reader.GetString(12),
-            CreatedAt = DateTimeOffset.Parse(reader.GetString(13))
+            ClaimToken = reader.IsDBNull(11) ? null : reader.GetString(11),
+            CompletedAt = reader.IsDBNull(12) ? null : DateTimeOffset.Parse(reader.GetString(12)),
+            Outcome = reader.IsDBNull(13) ? null : reader.GetString(13),
+            CreatedAt = DateTimeOffset.Parse(reader.GetString(14))
         };
     }
 

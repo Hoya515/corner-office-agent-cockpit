@@ -65,9 +65,13 @@ public interface ICommandQueue
 
     /// <summary>
     /// Mark a claimed command as completed or failed, recording the outcome.
-    /// Only the worker that holds the claim may complete it.
+    /// Only the worker that holds the claim may complete it, and only with the
+    /// claim token returned by ClaimNextDueAsync for the current claim attempt.
+    /// Throws if the command is not claimed, the token does not match, or the
+    /// command is no longer claimed (e.g. its lease expired and it was
+    /// reclaimed with a different token).
     /// </summary>
-    Task CompleteAsync(string commandId, string workerId, string? outcome,
+    Task CompleteAsync(string commandId, string claimToken, string? outcome,
         CancellationToken ct = default);
 
     /// <summary>

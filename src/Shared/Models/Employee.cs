@@ -169,6 +169,7 @@ public sealed class Command
     public string Status { get; init; } = "pending";
     public string? ClaimedBy { get; init; }
     public DateTimeOffset? ClaimedAt { get; init; }
+    public string? ClaimToken { get; init; }
     public DateTimeOffset? CompletedAt { get; init; }
     public string? Outcome { get; init; }
 }

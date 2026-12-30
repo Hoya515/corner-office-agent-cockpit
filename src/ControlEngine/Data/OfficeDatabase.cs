@@ -169,6 +169,7 @@ CREATE TABLE IF NOT EXISTS commands (
     status TEXT NOT NULL DEFAULT 'pending', -- pending | claimed | completed | failed
     claimed_by TEXT,
     claimed_at TEXT,
+    claim_token TEXT,
     completed_at TEXT,
     outcome TEXT,
     created_at TEXT NOT NULL DEFAULT (datetime('now'))

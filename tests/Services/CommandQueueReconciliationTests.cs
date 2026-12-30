@@ -113,8 +113,8 @@ public class CommandQueueReconciliationTests : IClassFixture<DatabaseTestFixture
 
         // The original (stale) worker's complete should throw — it no longer holds the claim.
         var ex = await Assert.ThrowsAsync<InvalidOperationException>(() =>
-            queue.CompleteAsync("cmd-stale", "worker-1", "success"));
-        Assert.Contains("not claimed by worker worker-1", ex.Message);
+            queue.CompleteAsync("cmd-stale", "stale-token", "success"));
+        Assert.Contains("not claimed with the provided token", ex.Message);
     }
 
     [Fact]
@@ -148,12 +148,14 @@ public class CommandQueueReconciliationTests : IClassFixture<DatabaseTestFixture
         Assert.NotNull(claimedByWorker2);
         Assert.NotEqual(claimedByWorker1.ClaimedBy, claimedByWorker2.ClaimedBy);
 
-        // Worker 1's stale completion attempt is rejected — it no longer holds the claim.
+        // Worker 1's stale completion attempt is rejected — its old token no longer matches.
+        var token1 = claimedByWorker1.ClaimToken!;
         await Assert.ThrowsAsync<InvalidOperationException>(() =>
-            queue.CompleteAsync("cmd-slow", "worker-1", "success"));
+            queue.CompleteAsync("cmd-slow", token1, "success"));
 
-        // Worker 2 can complete successfully.
-        await queue.CompleteAsync("cmd-slow", "worker-2", "success");
+        // Worker 2 can complete successfully with its own token.
+        var token2 = claimedByWorker2.ClaimToken!;
+        await queue.CompleteAsync("cmd-slow", token2, "success");
     }
 
     [Fact]
@@ -176,6 +178,168 @@ public class CommandQueueReconciliationTests : IClassFixture<DatabaseTestFixture
 
         Assert.NotNull(c1);
         Assert.Null(c2); // only one command, second worker gets nothing
+    }
+
+    [Fact]
+    public async Task Stale_completion_after_reclaim_same_worker_throws()
+    {
+        using var db = _fixture.CreateDatabase();
+        var queue = new CommandQueue(db, leaseTtl: TimeSpan.FromMilliseconds(50));
+
+        await queue.EnqueueAsync(new Command
+        {
+            CommandId = "cmd-fence",
+            TargetType = "task",
+            TargetId = "task-1",
+            Operation = "start",
+            ExpiresAt = DateTimeOffset.UtcNow.AddMinutes(5),
+            IsIdempotent = true,
+        });
+
+        // First claim by worker-1 — gets token T1.
+        var claim1 = await queue.ClaimNextDueAsync("worker-1");
+        Assert.NotNull(claim1);
+        Assert.NotNull(claim1.ClaimToken);
+        var token1 = claim1.ClaimToken;
+
+        // Lease expires.
+        await Task.Delay(200);
+
+        // Reconcile resets the idempotent claim and clears its token.
+        var reclaimed = await queue.ReconcileStaleClaimsAsync();
+        Assert.Single(reclaimed);
+
+        // Same worker ID reclaims — gets a NEW token T2.
+        var claim2 = await queue.ClaimNextDueAsync("worker-1");
+        Assert.NotNull(claim2);
+        Assert.NotNull(claim2.ClaimToken);
+        var token2 = claim2.ClaimToken!;
+        Assert.NotEqual(token1, token2);
+
+        // The old attempt's token T1 no longer matches — stale completion throws.
+        var ex = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            queue.CompleteAsync("cmd-fence", token1, "success"));
+        Assert.Contains("not claimed with the provided token", ex.Message);
+
+        // The new token T2 completes successfully.
+        await queue.CompleteAsync("cmd-fence", token2, "success");
+    }
+
+    [Fact]
+    public async Task Stale_completion_after_reclaim_different_worker_throws()
+    {
+        using var db = _fixture.CreateDatabase();
+        var queue = new CommandQueue(db, leaseTtl: TimeSpan.FromMilliseconds(50));
+
+        await queue.EnqueueAsync(new Command
+        {
+            CommandId = "cmd-fence-2",
+            TargetType = "task",
+            TargetId = "task-1",
+            Operation = "start",
+            ExpiresAt = DateTimeOffset.UtcNow.AddMinutes(5),
+            IsIdempotent = true,
+        });
+
+        // Worker-1 claims — gets token T1.
+        var claim1 = await queue.ClaimNextDueAsync("worker-1");
+        Assert.NotNull(claim1);
+        Assert.NotNull(claim1.ClaimToken);
+        var token1 = claim1.ClaimToken!;
+
+        // Lease expires, reconcile resets, worker-2 claims — gets token T2.
+        await Task.Delay(200);
+        var reclaimed = await queue.ReconcileStaleClaimsAsync();
+        Assert.Single(reclaimed);
+
+        var claim2 = await queue.ClaimNextDueAsync("worker-2");
+        Assert.NotNull(claim2);
+        Assert.NotNull(claim2.ClaimToken);
+        var token2 = claim2.ClaimToken!;
+        Assert.NotEqual(token1, token2);
+
+        // Worker-1's old token T1 cannot complete worker-2's claim.
+        var ex = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            queue.CompleteAsync("cmd-fence-2", token1, "success"));
+        Assert.Contains("not claimed with the provided token", ex.Message);
+
+        // Worker-2's token T2 completes successfully.
+        await queue.CompleteAsync("cmd-fence-2", token2, "success");
+    }
+
+    [Fact]
+    public async Task Claim_token_changes_on_every_reclaim()
+    {
+        using var db = _fixture.CreateDatabase();
+        var queue = new CommandQueue(db, leaseTtl: TimeSpan.FromMilliseconds(50));
+
+        await queue.EnqueueAsync(new Command
+        {
+            CommandId = "cmd-token",
+            TargetType = "task",
+            TargetId = "task-1",
+            Operation = "start",
+            ExpiresAt = DateTimeOffset.UtcNow.AddMinutes(5),
+            IsIdempotent = true,
+        });
+
+        var claim1 = await queue.ClaimNextDueAsync("worker-1");
+        Assert.NotNull(claim1);
+        var token1 = claim1.ClaimToken;
+
+        await Task.Delay(200);
+        var reclaimed = await queue.ReconcileStaleClaimsAsync();
+        Assert.Single(reclaimed);
+
+        var claim2 = await queue.ClaimNextDueAsync("worker-1");
+        Assert.NotNull(claim2);
+        var token2 = claim2.ClaimToken;
+
+        Assert.NotNull(token1);
+        Assert.NotNull(token2);
+        Assert.NotEqual(token1, token2);
+
+        // Old token invalid, new token valid.
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            queue.CompleteAsync("cmd-token", token1, "success"));
+        await queue.CompleteAsync("cmd-token", token2, "success");
+    }
+
+    [Fact]
+    public async Task Non_idempotent_claim_not_reset_after_lease_expiry()
+    {
+        using var db = _fixture.CreateDatabase();
+        var queue = new CommandQueue(db, leaseTtl: TimeSpan.FromMilliseconds(50));
+
+        await queue.EnqueueAsync(new Command
+        {
+            CommandId = "cmd-nonidem-fence",
+            TargetType = "task",
+            TargetId = "task-1",
+            Operation = "delete",
+            ExpiresAt = DateTimeOffset.UtcNow.AddMinutes(5),
+            IsIdempotent = false,
+        });
+
+        var claim = await queue.ClaimNextDueAsync("worker-1");
+        Assert.NotNull(claim);
+        Assert.False(claim.IsIdempotent);
+
+        // Lease expires — non-idempotent claim is NOT reset.
+        await Task.Delay(200);
+        var reclaimed = await queue.ReconcileStaleClaimsAsync();
+        Assert.Empty(reclaimed);
+
+        // Still not claimable by another worker.
+        var again = await queue.ClaimNextDueAsync("worker-2");
+        Assert.Null(again);
+
+        // Visible via ListStaleClaimsAsync for operator review.
+        var stale = await queue.ListStaleClaimsAsync();
+        Assert.Single(stale);
+        Assert.Equal("cmd-nonidem-fence", stale[0].CommandId);
+        Assert.False(stale[0].IsIdempotent);
+        Assert.Equal("claimed", stale[0].Status);
     }
 
     [Fact]

@@ -112,15 +112,16 @@ public class CommandQueueTests : IClassFixture<DatabaseTestFixture>
 
         var command = await queue.ClaimNextDueAsync("worker-1");
         Assert.NotNull(command);
+        Assert.NotNull(command.ClaimToken);
 
-        await queue.CompleteAsync("cmd-1", "worker-1", "success");
+        await queue.CompleteAsync("cmd-1", command.ClaimToken, "success");
 
         var remaining = await queue.ClaimNextDueAsync("worker-1");
         Assert.Null(remaining);
     }
 
     [Fact]
-    public async Task Complete_by_wrong_worker_throws()
+    public async Task Complete_with_valid_token_succeeds()
     {
         using var db = _fixture.CreateDatabase();
         var queue = new CommandQueue(db);
@@ -134,11 +135,37 @@ public class CommandQueueTests : IClassFixture<DatabaseTestFixture>
             ExpiresAt = DateTimeOffset.UtcNow.AddMinutes(5),
         });
 
-        await queue.ClaimNextDueAsync("worker-1");
+        var command = await queue.ClaimNextDueAsync("worker-1");
+        Assert.NotNull(command);
+        Assert.NotNull(command.ClaimToken);
+
+        await queue.CompleteAsync("cmd-1", command.ClaimToken, "success");
+
+        var remaining = await queue.ClaimNextDueAsync("worker-1");
+        Assert.Null(remaining);
+    }
+
+    [Fact]
+    public async Task Complete_with_wrong_token_throws()
+    {
+        using var db = _fixture.CreateDatabase();
+        var queue = new CommandQueue(db);
+
+        await queue.EnqueueAsync(new Command
+        {
+            CommandId = "cmd-1",
+            TargetType = "task",
+            TargetId = "task-1",
+            Operation = "start",
+            ExpiresAt = DateTimeOffset.UtcNow.AddMinutes(5),
+        });
+
+        var command = await queue.ClaimNextDueAsync("worker-1");
+        Assert.NotNull(command);
 
         var ex = await Assert.ThrowsAsync<InvalidOperationException>(() =>
-            queue.CompleteAsync("cmd-1", "worker-2", "success"));
-        Assert.Contains("not claimed by worker worker-2", ex.Message);
+            queue.CompleteAsync("cmd-1", "wrong-token", "success"));
+        Assert.Contains("not claimed with the provided token", ex.Message);
     }
 
     [Fact]
