@@ -161,17 +161,28 @@ public class PermissionPolicyGrantTests
     }
 
     [Fact]
-    public void Synchronous_Evaluate_skip_grant_check_when_no_principal()
+    public void Synchronous_Evaluate_with_grant_store_denies_bypass()
     {
-        // The sync Evaluate overload has no principalId, so grant verification
-        // is skipped. It uses heuristic role-preset checks only.
+        // P0-QA-001: When a grant store is configured, synchronous evaluation
+        // cannot perform the async grant check and must deny rather than bypass.
         var policy = new PermissionPolicy(new TestGrantStore());
         var result = policy.Evaluate(Role.Intern, "read", "assigned-1",
             ProviderCapability.Observe);
 
-        // Intern read-only with non-generic scope is permitted by role preset.
-        // Grant check is skipped because there's no principalId.
+        Assert.False(result.Permitted);
+        Assert.Contains("bypasses grant verification", result.Reason);
+    }
+
+    [Fact]
+    public void Synchronous_Evaluate_without_grant_store_uses_role_only()
+    {
+        // Without a grant store, sync Evaluate uses role-preset checks only.
+        var policy = new PermissionPolicy();
+        var result = policy.Evaluate(Role.Intern, "read", "assigned-1",
+            ProviderCapability.Observe);
+
         Assert.True(result.Permitted);
+        Assert.Contains("Intern:", result.Reason);
     }
 
     [Fact]

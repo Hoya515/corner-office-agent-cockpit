@@ -5,25 +5,28 @@ using CornerOffice.Cockpit.Shared.Contracts;
 using CornerOffice.Cockpit.Shared.Models;
 
 /// <summary>
-/// Claude Code local provider adapter. Validates start/resume, observe, gate, cancel,
+/// Claude Code local provider adapter. Validates start/resume, gate, cancel,
 /// message, and acknowledgement separately. Native provider permission restrictions are
 /// always authoritative and cannot be broadened by a cockpit stamp; unsupported
 /// capabilities stay disabled with an explanation.
 ///
 /// Capabilities are advertised only for operations the adapter actually implements.
-/// The Claude CLI version probe confirms the CLI is present; it does NOT mean
-/// start/resume is implemented. Until start/resume is built against the provider's
-/// native control surface, that operation is reported as unsupported.
+/// Telemetry reads belong to the Agents Observe adapter; this control adapter
+/// implements no operations itself. The Claude CLI version probe confirms the CLI
+/// is present; it does NOT mean start/resume is implemented. Until start/resume is
+/// built against the provider's native control surface, that operation is reported
+/// as unsupported.
 /// </summary>
 public sealed class ClaudeCodeAdapter : IProviderAdapter
 {
     public string ProviderName => "Claude Code";
     public string Version => "local";
 
-    // Observe is the only capability actually implemented by this adapter.
-    // StartResume is intentionally NOT advertised until the start/resume integration
-    // is validated against provider-native control interfaces (Phase 0).
-    public ProviderCapability Capabilities => ProviderCapability.Observe;
+    // No capabilities are implemented by this adapter: observe telemetry is read
+    // through the Agents Observe adapter, and start/resume plus the control surface
+    // are not yet implemented. Advertising Observe here would let callers (and
+    // PermissionPolicy) treat this adapter as a telemetry source it is not.
+    public ProviderCapability Capabilities => ProviderCapability.None;
 
     public bool Healthy => _healthy;
     public string? HealthNote => _healthNote;
@@ -41,7 +44,7 @@ public sealed class ClaudeCodeAdapter : IProviderAdapter
     {
         var notes = new List<string>
         {
-            "observe: telemetry capture via Agents Observe hooks"
+            "observe: not implemented in this adapter — telemetry reads are handled by the Agents Observe adapter; no operations advertised"
         };
 
         bool cliAvailable;
@@ -89,7 +92,8 @@ public sealed class ClaudeCodeAdapter : IProviderAdapter
 
         return Task.FromResult<IReadOnlyList<ProviderOperation>>(new List<ProviderOperation>
         {
-            new() { Name = "observe", Supported = true },
+            new() { Name = "observe", Supported = false,
+                UnsupportedReason = "telemetry reads belong to the Agents Observe adapter; this control adapter implements no operations" },
             new() { Name = "start_resume", Supported = false,
                 UnsupportedReason = cliAvailable
                     ? "Claude CLI present but start/resume not yet implemented (Phase 0 deferred)"

@@ -26,7 +26,7 @@ builder.Services.AddSingleton<ICommandQueue, CommandQueue>();
 
 // Policy engine and scheduler.
 builder.Services.AddSingleton<PermissionPolicy>();
-builder.Services.AddSingleton<Scheduler>();
+builder.Services.AddSingleton<Scheduler>(sp => new Scheduler(sp.GetRequiredService<OfficeDatabase>()));
 
 // Phase 1: local foundation services.
 builder.Services.AddSingleton<ProjectService>();

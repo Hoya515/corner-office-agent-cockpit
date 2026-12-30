@@ -1,18 +1,27 @@
 namespace CornerOffice.Cockpit.Engine.Services;
 
+using CornerOffice.Cockpit.Engine.Data;
 using CornerOffice.Cockpit.Shared.Models;
 
 /// <summary>
 /// Task/dependency scheduler. Isolates assignments in worktrees; detects conflicting
 /// branch/worktree ownership and requires explicit resolution.
 ///
+/// Worktree ownership guarantees:
+///   * Paths are canonicalized before comparison (relative paths resolved against a
+///     base root, dot segments collapsed, drive-letter case normalized, trailing
+///     separators trimmed) so different spellings of the same workspace conflict.
+///   * Reservations are atomic in the database: worktree_reservations.worktree_path
+///     is UNIQUE, so two schedulers cannot reserve the same workspace for different
+///     tasks at the same time.
+///   * A run starts only when its dependencies are fulfilled (passed in as fulfilled
+///     dependency IDs); otherwise it blocks, fail closed.
+///
 /// Dependency semantics:
 ///   * Dependencies is a JSON array of task IDs (e.g. "[]" or "[\"task-1\",\"task-2\"]").
 ///   * An empty array or null means no dependencies — the run may start.
-///   * A nonempty array means the listed tasks must be resolved (fulfilled) before
-///     this run starts. This implementation does not track fulfillment state; any
-///     nonempty dependency list blocks the start until the scheduler is wired to a
-///     dependency resolver.
+///   * A nonempty array blocks until every listed task id appears in
+///     fulfilledDependencyIds (unknown dependencies never fulfill).
 ///   * A malformed string is treated as unresolved and blocks the start (fail closed).
 ///
 /// Worktree/branch comparisons are case-insensitive to match Windows filesystem and
@@ -23,35 +32,107 @@ using CornerOffice.Cockpit.Shared.Models;
 /// </summary>
 public sealed class Scheduler
 {
+    private readonly OfficeDatabase? _db;
+
+    public Scheduler(OfficeDatabase? db = null) => _db = db;
+
+    /// <summary>
+    /// Canonicalizes a worktree path so different spellings of the same workspace
+    /// compare equal: relative paths are resolved against baseRoot (or the current
+    /// directory when null), dot segments are collapsed, drive-letter case is
+    /// normalized on Windows, and trailing separators are trimmed.
+    /// </summary>
+    public static string CanonicalizeWorktreePath(string path, string? baseRoot = null)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+            throw new ArgumentException("Worktree path must not be empty.", nameof(path));
+
+        var normalized = path.Trim();
+        if (!Path.IsPathRooted(normalized))
+        {
+            var root = string.IsNullOrEmpty(baseRoot) ? Environment.CurrentDirectory : baseRoot;
+            normalized = Path.Combine(root, normalized);
+        }
+
+        // GetFullPath collapses "." and ".." segments and normalizes separators.
+        var full = Path.GetFullPath(normalized);
+
+        // Trim trailing directory separators, but keep a root separator ("C:\", "/").
+        while (full.Length > 1 && full.EndsWith(Path.DirectorySeparatorChar) &&
+               !(full.Length > 2 && full[^2] == Path.VolumeSeparatorChar))
+            full = full[0..^1];
+
+        // Windows: normalize drive-letter case ("c:\Foo" == "C:\Foo").
+        if (OperatingSystem.IsWindows() && full.Length >= 2 && full[1] == Path.VolumeSeparatorChar)
+            full = char.ToUpperInvariant(full[0]) + full[1..];
+
+        return full;
+    }
+
     /// <summary>
     /// Evaluates whether a run can start given the task's dependencies and current
     /// worktree/branch ownership state. Returns whether it can proceed and a reason.
+    /// Worktree paths are canonicalized before comparison.
     /// </summary>
     public (bool CanStart, string Reason) EvaluateRunStart(CockpitTask task,
-        IEnumerable<string> activeWorktrees, IEnumerable<string> activeBranches)
+        IEnumerable<string> activeWorktrees, IEnumerable<string> activeBranches,
+        IEnumerable<string>? fulfilledDependencyIds = null)
     {
+        var canonicalWorktree = CanonicalizeTaskWorktree(task);
+
         // Detect conflicting worktree ownership (case-insensitive on Windows).
-        if (!string.IsNullOrEmpty(task.Worktree) &&
-            activeWorktrees.Any(w => string.Equals(w, task.Worktree, StringComparison.OrdinalIgnoreCase)))
+        foreach (var active in activeWorktrees)
         {
-            return (false, $"Worktree '{task.Worktree}' is already in use; conflicting ownership must be resolved explicitly.");
+            if (string.IsNullOrEmpty(active)) continue;
+            string canonicalActive;
+            try { canonicalActive = CanonicalizeWorktreePath(active); }
+            catch { continue; } // an active entry we cannot parse is not a real conflict
+            if (string.Equals(canonicalWorktree, canonicalActive, StringComparison.OrdinalIgnoreCase))
+            {
+                return (false,
+                    $"Worktree '{task.Worktree}' is already in use; conflicting ownership must be resolved explicitly.");
+            }
         }
 
         // Detect conflicting branch ownership (case-insensitive).
-        if (!string.IsNullOrEmpty(task.Branch) &&
-            activeBranches.Any(b => string.Equals(b, task.Branch, StringComparison.OrdinalIgnoreCase)))
+        if (!string.IsNullOrEmpty(task.Branch))
         {
-            return (false, $"Branch '{task.Branch}' is already active; conflicting ownership must be resolved explicitly.");
+            foreach (var active in activeBranches)
+            {
+                if (string.Equals(active, task.Branch, StringComparison.OrdinalIgnoreCase))
+                {
+                    return (false,
+                        $"Branch '{task.Branch}' is already active; conflicting ownership must be resolved explicitly.");
+                }
+            }
         }
 
-        // Evaluate dependencies. Fail closed: unknown/malformed blocks.
+        // Evaluate dependencies. Fail closed: unfulfilled or malformed blocks.
         var deps = ParseDependencies(task.Dependencies);
         if (deps is null)
             return (false, "Task has malformed dependencies; reconcile before starting.");
-        if (deps.Count > 0)
-            return (false, $"Task has {deps.Count} unresolved dependency(-ies); reconcile before starting.");
+        var fulfilled = fulfilledDependencyIds is null
+            ? new HashSet<string>(StringComparer.Ordinal)
+            : fulfilledDependencyIds.Where(id => !string.IsNullOrEmpty(id)).ToHashSet(StringComparer.Ordinal);
+        var unfulfilled = deps.Where(id => !fulfilled.Contains(id)).ToList();
+        if (unfulfilled.Count > 0)
+            return (false,
+                $"Task has {unfulfilled.Count} unfulfilled dependency(-ies); reconcile before starting.");
 
         return (true, "Run can start; worktree and branch ownership are clear, dependencies satisfied.");
+    }
+
+    private string? CanonicalizeTaskWorktree(CockpitTask task)
+    {
+        if (string.IsNullOrEmpty(task.Worktree))
+            return null;
+        try { return CanonicalizeWorktreePath(task.Worktree); }
+        catch
+        {
+            // An invalid path can never be reserved safely — fail closed by
+            // returning a sentinel that matches nothing real.
+            return $"__invalid_worktree_path__{Guid.NewGuid():N}";
+        }
     }
 
     /// <summary>
@@ -95,6 +176,88 @@ public sealed class Scheduler
     }
 
     /// <summary>
+    /// Atomically reserves a canonical worktree path for a task. Returns true when
+    /// the reservation was created; false when the path (or the task) already holds
+    /// an active reservation. The UNIQUE constraint on worktree_path is the
+    /// arbitration point, so concurrent callers cannot both succeed.
+    /// Requires an OfficeDatabase; throws InvalidOperationException without one.
+    /// </summary>
+    public async Task<(bool Reserved, string Reason)> ReserveWorktreeAsync(string taskId,
+        string worktreePath, CancellationToken ct = default)
+    {
+        if (_db is null)
+            throw new InvalidOperationException(
+                "Scheduler was constructed without an OfficeDatabase; worktree reservations require one.");
+
+        if (string.IsNullOrWhiteSpace(taskId))
+            throw new ArgumentException("Task id must not be empty.", nameof(taskId));
+
+        var canonical = CanonicalizeWorktreePath(worktreePath);
+        var reservationId = Guid.NewGuid().ToString("N");
+        var now = ToUtcString(DateTimeOffset.UtcNow);
+
+        using var cmd = _db.Connection.CreateCommand();
+        cmd.CommandText = @"
+INSERT OR IGNORE INTO worktree_reservations
+    (reservation_id, task_id, worktree_path, reserved_at)
+VALUES (@id, @taskId, @path, @now)";
+        cmd.Parameters.AddWithValue("@id", reservationId);
+        cmd.Parameters.AddWithValue("@taskId", taskId);
+        cmd.Parameters.AddWithValue("@path", canonical);
+        cmd.Parameters.AddWithValue("@now", now);
+
+        var rows = await cmd.ExecuteNonQueryAsync(ct);
+        if (rows == 1)
+            return (true, $"Worktree '{canonical}' reserved for task '{taskId}'.");
+
+        return (false,
+            $"Worktree '{canonical}' is already reserved by another task; conflicting ownership must be resolved explicitly.");
+    }
+
+    /// <summary>
+    /// Releases a task's active worktree reservation, if any. Returns true when a
+    /// reservation was released.
+    /// </summary>
+    public async Task<bool> ReleaseWorktreeAsync(string taskId, CancellationToken ct = default)
+    {
+        if (_db is null)
+            throw new InvalidOperationException(
+                "Scheduler was constructed without an OfficeDatabase; worktree reservations require one.");
+
+        using var cmd = _db.Connection.CreateCommand();
+        cmd.CommandText = @"
+UPDATE worktree_reservations
+SET released_at = @now
+WHERE task_id = @taskId AND released_at IS NULL";
+        cmd.Parameters.AddWithValue("@now", ToUtcString(DateTimeOffset.UtcNow));
+        cmd.Parameters.AddWithValue("@taskId", taskId);
+
+        return (await cmd.ExecuteNonQueryAsync(ct)) > 0;
+    }
+
+    /// <summary>
+    /// Returns all worktree paths with an active (unreleased) reservation, suitable
+    /// for feeding activeWorktrees into EvaluateRunStart.
+    /// </summary>
+    public async Task<IReadOnlyList<string>> ListActiveReservationsAsync(CancellationToken ct = default)
+    {
+        var results = new List<string>();
+        if (_db is null) return results;
+
+        using var cmd = _db.Connection.CreateCommand();
+        cmd.CommandText = @"
+SELECT worktree_path
+FROM worktree_reservations
+WHERE released_at IS NULL
+ORDER BY reserved_at ASC";
+
+        using var reader = await cmd.ExecuteReaderAsync(ct);
+        while (await reader.ReadAsync(ct))
+            results.Add(reader.GetString(0));
+        return results;
+    }
+
+    /// <summary>
     /// Reconciles a previous run before reassigning a task to a new employee/session.
     /// Preserves the original handoff, worktree, attempt, and audit trail; avoids
     /// concurrent ownership of the same mutable workspace.
@@ -111,4 +274,10 @@ public sealed class Scheduler
             "run-state inspection, attempt tracking, and audit-trail review are " +
             "required before reassignment. Workspace not released.");
     }
+
+    /// <summary>
+    /// Normalizes a DateTimeOffset to UTC before serializing as ISO-8601 text.
+    /// </summary>
+    private static string ToUtcString(DateTimeOffset dto) =>
+        dto.UtcDateTime.ToString("yyyy-MM-ddTHH:mm:ss.fffffffZ");
 }

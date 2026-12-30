@@ -64,20 +64,47 @@ public interface ICommandQueue
     Task<Command?> ClaimNextDueAsync(string workerId, CancellationToken ct = default);
 
     /// <summary>
-    /// Mark a claimed command as completed or failed, recording the outcome.
+    /// Mark a claimed command as verified or failed, recording the outcome.
     /// Only the worker that holds the claim may complete it, and only with the
     /// claim token returned by ClaimNextDueAsync for the current claim attempt.
-    /// Throws if the command is not claimed, the token does not match, or the
-    /// command is no longer claimed (e.g. its lease expired and it was
-    /// reclaimed with a different token).
+    /// No success is fabricated: a non-empty caller-reported outcome becomes the
+    /// verified terminal state; an empty outcome is failure. Throws if the
+    /// command is not claimed, the token does not match, or the command is no
+    /// longer claimed.
     /// </summary>
     Task CompleteAsync(string commandId, string claimToken, string? outcome,
         CancellationToken ct = default);
 
     /// <summary>
+    /// Record that a claimed command has been dispatched to the external system;
+    /// the effect is in flight. Transition: claimed → dispatched.
+    /// </summary>
+    Task DispatchAsync(string commandId, string claimToken, CancellationToken ct = default);
+
+    /// <summary>
+    /// Record that the external system acknowledged the command.
+    /// Transition: dispatched → acknowledged.
+    /// </summary>
+    Task AcknowledgeAsync(string commandId, string claimToken, CancellationToken ct = default);
+
+    /// <summary>
+    /// Record that the command's external effect was verified complete.
+    /// Transition: acknowledged → verified — the only terminal success state.
+    /// </summary>
+    Task VerifyAsync(string commandId, string claimToken, string? verifiedOutcome,
+        CancellationToken ct = default);
+
+    /// <summary>
+    /// Mark unclaimed commands whose expiration has passed as expired so they
+    /// are no longer offered for claiming. Returns the number of commands
+    /// marked. Expired commands are not auto-retried.
+    /// </summary>
+    Task<int> MarkExpiredAsync(CancellationToken ct = default);
+
+    /// <summary>
     /// Reconciles claims whose claim lease has expired.
-    /// Resets only idempotent claims back to pending (safe to retry).
-    /// Non-idempotent claims are left in 'claimed' and must be reconciled manually.
+    /// Idempotent claims are reset to queued (safe to retry) and returned.
+    /// Non-idempotent claims become uncertain and are not auto-retried.
     /// </summary>
     Task<IReadOnlyList<Command>> ReconcileStaleClaimsAsync(CancellationToken ct = default);
 

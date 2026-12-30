@@ -80,7 +80,7 @@ public class PermissionPolicyTests
         var (outside, outsideReason) = _policy.Evaluate(Role.Specialist, "deploy", "project",
             ProviderCapability.None);
         Assert.False(outside);
-        Assert.Contains("stamp", outsideReason);
+        Assert.Contains("not within any recognized specialist domain", outsideReason);
     }
 
     [Fact]

@@ -151,6 +151,25 @@ public sealed class Decision
 }
 
 /// <summary>
+/// Typed execution state of a durable command. Intermediate states
+/// (dispatched, acknowledged) are never reported as success — only
+/// Verified is a terminal success state, which prevents fake success.
+/// </summary>
+public enum CommandStatus
+{
+    Queued,      // enqueued, awaiting a claim
+    Claimed,     // leased to a worker; external effect may or may not have happened
+    Dispatched,  // handed to the external system; effect in flight
+    Acknowledged,// external system acknowledged receipt
+    Verified,    // terminal success: effect verified complete
+    Failed,      // terminal failure: effect did not succeed
+    Expired,     // expires_at passed before completion
+    Uncertain,   // outcome unknown: a non-idempotent claim lapsed; operator
+                 // reconciliation required before any retry (no auto-retry)
+    Unsupported, // terminal: the provider cannot perform this operation
+}
+
+/// <summary>
 /// A durable command: unique id, expiration, preconditions. Retry only safely idempotent
 /// operations; reconcile uncertain outcomes before reissuing.
 /// </summary>
@@ -167,7 +186,7 @@ public sealed class Command
     public DateTimeOffset CreatedAt { get; init; } = DateTimeOffset.UtcNow;
 
     // Claim/lease state (populated when read from the queue after claim)
-    public string Status { get; init; } = "pending";
+    public CommandStatus Status { get; init; } = CommandStatus.Queued;
     public string? ClaimedBy { get; init; }
     public DateTimeOffset? ClaimedAt { get; init; }
     public string? ClaimToken { get; init; }

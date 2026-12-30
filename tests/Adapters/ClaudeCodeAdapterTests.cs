@@ -13,20 +13,21 @@ public class ClaudeCodeAdapterTests
 
         Assert.Equal("Claude Code", adapter.ProviderName);
         Assert.Equal("local", adapter.Version);
-        // Only Observe is implemented; StartResume is intentionally not advertised.
-        Assert.Equal(ProviderCapability.Observe, adapter.Capabilities);
+        // No capabilities are implemented by this adapter; observe telemetry belongs
+        // to the Agents Observe adapter.
+        Assert.Equal(ProviderCapability.None, adapter.Capabilities);
     }
 
     [Fact]
-    public async Task Probe_health_reports_observe_capability_and_cli_status()
+    public async Task Probe_health_reports_no_capabilities_and_cli_status()
     {
         var adapter = new ClaudeCodeAdapter();
 
         var health = await adapter.ProbeHealthAsync();
 
-        Assert.Equal(ProviderCapability.Observe, health.Capabilities);
+        Assert.Equal(ProviderCapability.None, health.Capabilities);
         Assert.NotNull(health.Note);
-        Assert.Contains("observe", health.Note);
+        Assert.Contains("Agents Observe adapter", health.Note);
         // Healthy reflects whether the Claude CLI is present in this environment.
         Assert.Equal(IsClaudeCliAvailable(), health.Healthy);
     }
@@ -39,7 +40,8 @@ public class ClaudeCodeAdapterTests
         var ops = await adapter.ListOperationsAsync();
 
         var observe = Assert.Single(ops, o => o.Name == "observe");
-        Assert.True(observe.Supported);
+        Assert.False(observe.Supported);
+        Assert.Contains("Agents Observe adapter", observe.UnsupportedReason);
 
         var startResume = Assert.Single(ops, o => o.Name == "start_resume");
         Assert.False(startResume.Supported);

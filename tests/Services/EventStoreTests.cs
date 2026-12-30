@@ -3,6 +3,7 @@ using CornerOffice.Cockpit.Engine.Services;
 using CornerOffice.Cockpit.Shared.Models;
 using Microsoft.Data.Sqlite;
 using Xunit;
+using System.Linq;
 
 namespace CornerOffice.Cockpit.Tests.Services;
 
@@ -175,6 +176,136 @@ VALUES ('session-1', 'employee-1', 'project-1');
         var events = await store.ReadSinceAsync("session-1", 0);
         Assert.Single(events);
         Assert.Equal("evt-dup", events[0].EventId);
+    }
+
+    [Fact]
+    public async Task Append_rejects_unknown_session_id()
+    {
+        using var db = _fixture.CreateDatabase();
+        var store = new EventStore(db);
+        await SeedParentRecords(db);
+
+        var ex = await Assert.ThrowsAsync<ArgumentException>(() => store.AppendAsync(new Event
+        {
+            EventId = "evt-1",
+            SessionId = "no-session",
+            EmployeeId = "employee-1",
+            ProjectId = "project-1",
+            Type = "tool_call",
+            Cursor = 0,
+        }));
+
+        Assert.Contains("no-session", ex.Message);
+        Assert.Empty(await store.ReadSinceAsync("no-session", 0));
+    }
+
+    [Fact]
+    public async Task Append_rejects_mismatched_employee_id()
+    {
+        using var db = _fixture.CreateDatabase();
+        var store = new EventStore(db);
+        await SeedParentRecords(db);
+
+        // Add a second employee in the same project to make the mismatch concrete.
+        using (var cmd = db.Connection.CreateCommand())
+        {
+            cmd.CommandText = "INSERT OR IGNORE INTO employees (employee_id, name, role) VALUES ('employee-2', 'Employee 2', 0)";
+            await cmd.ExecuteNonQueryAsync();
+        }
+
+        var ex = await Assert.ThrowsAsync<ArgumentException>(() => store.AppendAsync(new Event
+        {
+            EventId = "evt-1",
+            SessionId = "session-1",
+            EmployeeId = "employee-2",
+            ProjectId = "project-1",
+            Type = "tool_call",
+            Cursor = 0,
+        }));
+
+        Assert.Contains("employee-2", ex.Message);
+        Assert.Contains("employee-1", ex.Message);
+    }
+
+    [Fact]
+    public async Task Append_rejects_mismatched_project_id()
+    {
+        using var db = _fixture.CreateDatabase();
+        var store = new EventStore(db);
+        await SeedParentRecords(db);
+
+        using (var cmd = db.Connection.CreateCommand())
+        {
+            cmd.CommandText = @"
+INSERT OR IGNORE INTO projects (project_id, name) VALUES ('project-2', 'Project 2');
+INSERT OR IGNORE INTO sessions (session_id, employee_id, project_id)
+VALUES ('session-2', 'employee-1', 'project-2');";
+            await cmd.ExecuteNonQueryAsync();
+        }
+
+        // event-1's session (session-1) belongs to project-1, but event claims project-2.
+        var ex = await Assert.ThrowsAsync<ArgumentException>(() => store.AppendAsync(new Event
+        {
+            EventId = "evt-1",
+            SessionId = "session-1",
+            EmployeeId = "employee-1",
+            ProjectId = "project-2",
+            Type = "tool_call",
+            Cursor = 0,
+        }));
+
+        Assert.Contains("project-2", ex.Message);
+        Assert.Contains("project-1", ex.Message);
+    }
+
+    [Fact]
+    public async Task Append_accepts_valid_attribution_and_writes_event()
+    {
+        using var db = _fixture.CreateDatabase();
+        var store = new EventStore(db);
+        await SeedParentRecords(db);
+
+        await store.AppendAsync(new Event
+        {
+            EventId = "evt-1",
+            SessionId = "session-1",
+            EmployeeId = "employee-1",
+            ProjectId = "project-1",
+            Type = "tool_call",
+            Cursor = 0,
+        });
+
+        var events = await store.ReadSinceAsync("session-1", 0);
+        Assert.Single(events);
+        Assert.Equal("evt-1", events[0].EventId);
+    }
+
+    [Fact]
+    public async Task Concurrent_appends_are_assigned_unique_monotonic_cursors()
+    {
+        using var db = _fixture.CreateDatabase();
+        var store = new EventStore(db);
+        await SeedParentRecords(db);
+
+        // Fire many concurrent appends for the same session. Each must receive a
+        // distinct, monotonically increasing cursor — no two appends may share a
+        // cursor, which would break per-session ordering.
+        var tasks = Enumerable.Range(0, 25).Select(i => store.AppendAsync(new Event
+        {
+            EventId = $"evt-concurrent-{i}",
+            SessionId = "session-1",
+            EmployeeId = "employee-1",
+            ProjectId = "project-1",
+            Type = "tool_call",
+            Payload = $"{{\"i\":{i}}}",
+            Cursor = 0,
+        }));
+        await Task.WhenAll(tasks);
+
+        var events = await store.ReadSinceAsync("session-1", 0);
+        Assert.Equal(25, events.Count);
+        var cursors = events.Select(e => e.Cursor).OrderBy(c => c).ToList();
+        Assert.Equal(Enumerable.Range(1, 25).Select(i => (long)i), cursors);
     }
 
     [Fact]

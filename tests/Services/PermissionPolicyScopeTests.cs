@@ -54,21 +54,31 @@ public class PermissionPolicyScopeTests
     }
 
     [Fact]
-    public void Specialist_deploy_with_scope_deploy_domain_is_permitted()
+    public void Specialist_ocr_with_scope_ocr_domain_is_permitted()
     {
-        var (permitted, reason) = _policy.Evaluate(Role.Specialist, "deploy", "deploy-domain",
+        var (permitted, reason) = _policy.Evaluate(Role.Specialist, "ocr", "ocr-domain",
             ProviderCapability.None);
         Assert.True(permitted);
     }
 
     [Fact]
-    public void Specialist_deploy_with_scope_deploy_is_denied()
+    public void Specialist_ocr_with_scope_ocr_is_denied()
     {
-        // Scope "deploy" (the action name itself) is not a valid domain.
-        var (permitted, reason) = _policy.Evaluate(Role.Specialist, "deploy", "deploy",
+        // Scope "ocr" (the action name itself) is not a valid domain.
+        var (permitted, reason) = _policy.Evaluate(Role.Specialist, "ocr", "ocr",
             ProviderCapability.None);
         Assert.False(permitted);
-        Assert.Contains("outside domain", reason);
+        Assert.Contains("not the domain for action", reason);
+    }
+
+    [Fact]
+    public void Specialist_undeclared_action_is_denied()
+    {
+        // "deploy" is not a recognized specialist domain action.
+        var (permitted, reason) = _policy.Evaluate(Role.Specialist, "deploy", "deploy-domain",
+            ProviderCapability.None);
+        Assert.False(permitted);
+        Assert.Contains("not within any recognized specialist domain", reason);
     }
 
     [Fact]

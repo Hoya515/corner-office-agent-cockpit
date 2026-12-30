@@ -77,7 +77,7 @@ INSERT INTO commands
     (command_id, target_type, target_id, operation, payload, expires_at,
      preconditions, is_idempotent, status, claim_token, created_at)
 VALUES (@id, @targetType, @targetId, @operation, @payload, @expiresAt,
-        @preconditions, @isIdempotent, 'pending', NULL, @createdAt)";
+        @preconditions, @isIdempotent, 'queued', NULL, @createdAt)";
         cmd.Parameters.AddWithValue("@id", id);
         cmd.Parameters.AddWithValue("@targetType", command.TargetType);
         cmd.Parameters.AddWithValue("@targetId", command.TargetId);
@@ -114,12 +114,12 @@ SET status = 'claimed',
 WHERE command_id = (
     SELECT command_id
     FROM commands
-    WHERE status = 'pending'
+    WHERE status = 'queued'
       AND expires_at > @now
     ORDER BY created_at ASC
     LIMIT 1
 )
-  AND status = 'pending';
+  AND status = 'queued';
 SELECT command_id, target_type, target_id, operation, payload, expires_at,
        preconditions, is_idempotent, status, claimed_by, claimed_at,
        claim_token, completed_at, outcome, created_at
@@ -138,12 +138,14 @@ WHERE claim_token = @token AND status = 'claimed';
     }
 
     /// <summary>
-    /// Marks a claimed command as completed or failed and records the outcome.
+    /// Marks a claimed command as verified or failed and records the outcome.
     /// Only the worker holding the current claim may complete it, and only with
     /// the claim token returned by ClaimNextDueAsync for that attempt.
-    /// Throws if the command is not claimed, the token does not match, or the
-    /// command is no longer claimed (e.g. its lease expired and it was
-    /// reclaimed with a different token).
+    /// No success is fabricated: a non-empty caller-reported outcome becomes the
+    /// verified terminal state; an empty outcome is failure. Throws if the
+    /// command is not claimed, the token does not match, or the command is no
+    /// longer claimed (e.g. its lease expired and it was reclaimed with a
+    /// different token).
     /// </summary>
     public async Task CompleteAsync(string commandId, string claimToken,
         string? outcome, CancellationToken ct = default)
@@ -158,7 +160,10 @@ WHERE command_id = @id
   AND claim_token = @token
   AND status = 'claimed';
 ";
-        var status = string.IsNullOrEmpty(outcome) ? "failed" : "completed";
+        // No fake success: a terminal state is recorded only from the caller's
+        // reported outcome — nothing here fabricates success. An empty outcome
+        // means failure; anything the caller reports becomes the verified outcome.
+        var status = string.IsNullOrEmpty(outcome) ? "failed" : "verified";
         cmd.Parameters.AddWithValue("@status", status);
         cmd.Parameters.AddWithValue("@now", ToUtcString(DateTimeOffset.UtcNow));
         cmd.Parameters.AddWithValue("@outcome", (object?)outcome ?? DBNull.Value);
@@ -177,17 +182,103 @@ WHERE command_id = @id
     }
 
     /// <summary>
+    /// Records that a claimed command has been handed to the external system;
+    /// the effect is now in flight. Transition: claimed → dispatched.
+    /// Throws if the command is not claimed with the provided token.
+    /// </summary>
+    public async Task DispatchAsync(string commandId, string claimToken, CancellationToken ct = default)
+    {
+        await TransitionAsync(commandId, claimToken, "claimed", "dispatched", null, ct);
+    }
+
+    /// <summary>
+    /// Records that the external system acknowledged the command.
+    /// Transition: dispatched → acknowledged. Throws if the command is not
+    /// dispatched with the provided token.
+    /// </summary>
+    public async Task AcknowledgeAsync(string commandId, string claimToken, CancellationToken ct = default)
+    {
+        await TransitionAsync(commandId, claimToken, "dispatched", "acknowledged", null, ct);
+    }
+
+    /// <summary>
+    /// Records that the command's external effect was verified complete.
+    /// Transition: acknowledged → verified. Verified is the only terminal
+    /// success state — dispatched and acknowledged are never reported as
+    /// success, so there is no fake success. Throws if the command is not
+    /// acknowledged with the provided token.
+    /// </summary>
+    public async Task VerifyAsync(string commandId, string claimToken, string? verifiedOutcome = null,
+        CancellationToken ct = default)
+    {
+        await TransitionAsync(commandId, claimToken, "acknowledged", "verified", verifiedOutcome, ct);
+    }
+
+    /// <summary>
+    /// Marks unclaimed commands whose expiration has passed as expired so
+    /// they are no longer offered for claiming. Returns the number of
+    /// commands marked. Expired commands may be re-enqueued with a fresh
+    /// expiration; they are not auto-retried.
+    /// </summary>
+    public async Task<int> MarkExpiredAsync(CancellationToken ct = default)
+    {
+        var now = ToUtcString(DateTimeOffset.UtcNow);
+        using var cmd = _db.Connection.CreateCommand();
+        cmd.CommandText = @"
+UPDATE commands
+SET status = 'expired'
+WHERE status = 'queued'
+  AND expires_at <= @now";
+        cmd.Parameters.AddWithValue("@now", now);
+        return (int)(await cmd.ExecuteNonQueryAsync(ct));
+    }
+
+    /// <summary>
+    /// Single-row state transition gated on command id, claim token, and
+    /// expected source status — the claim-token fence. Throws
+    /// InvalidOperationException when no row matches (wrong token, wrong
+    /// status, or unknown command).
+    /// </summary>
+    private async Task TransitionAsync(string commandId, string claimToken, string fromStatus,
+        string toStatus, string? outcome, CancellationToken ct)
+    {
+        using var cmd = _db.Connection.CreateCommand();
+        cmd.CommandText = @"
+UPDATE commands
+SET status = @toStatus,
+    completed_at = CASE WHEN @toStatus IN ('verified', 'failed') THEN @now ELSE completed_at END,
+    outcome = COALESCE(@outcome, outcome)
+WHERE command_id = @id
+  AND claim_token = @token
+  AND status = @fromStatus;
+";
+        cmd.Parameters.AddWithValue("@toStatus", toStatus);
+        cmd.Parameters.AddWithValue("@now", ToUtcString(DateTimeOffset.UtcNow));
+        cmd.Parameters.AddWithValue("@outcome", (object?)outcome ?? DBNull.Value);
+        cmd.Parameters.AddWithValue("@id", commandId);
+        cmd.Parameters.AddWithValue("@token", claimToken);
+        cmd.Parameters.AddWithValue("@fromStatus", fromStatus);
+
+        var rowsAffected = await cmd.ExecuteNonQueryAsync(ct);
+        if (rowsAffected == 0)
+        {
+            throw new InvalidOperationException(
+                $"Command {commandId} is not in '{fromStatus}' state with the provided token.");
+        }
+    }
+
+    /// <summary>
     /// Reconciles claims whose lease has expired (claimed but never completed).
     ///
     /// Safe-retry contract:
-    ///   * Idempotent commands (IsIdempotent = 1) are reset to 'pending' and
+    ///   * Idempotent commands (IsIdempotent = 1) are reset to 'queued' and
     ///     returned as safe to retry. Their external effect can be safely
     ///     repeated or is known to have no side effects. Their claim token is
 ///     cleared so any stale token from the old attempt is invalidated.
-    ///   * Non-idempotent commands are LEFT in 'claimed' status and are NOT
+    ///   * Non-idempotent commands are transitioned to 'uncertain' and are NOT
     ///     returned. Their external effect may already have been performed
     ///     before the worker crashed, or the worker may still be running.
-    ///     Blindly retrying them risks duplicate external effects. An operator
+    ///     Blindly retrying them risks duplicate external effects — there is no auto-retry of uncertain non-idempotent commands. An operator
     ///     must reconcile them using ListStaleClaimsAsync before retry.
     ///
     /// This method does NOT verify external outcomes — it cannot know whether a
@@ -199,11 +290,23 @@ WHERE command_id = @id
     {
         var leaseExpiry = ToUtcString(DateTimeOffset.UtcNow.Subtract(_leaseTtl));
 
+        // Non-idempotent expired claims become uncertain: never auto-retried.
+        using var uncertainCmd = _db.Connection.CreateCommand();
+        uncertainCmd.CommandText = @"
+UPDATE commands
+SET status = 'uncertain'
+WHERE status = 'claimed'
+  AND claimed_at IS NOT NULL
+  AND claimed_at < @leaseExpiry
+  AND is_idempotent = 0";
+        uncertainCmd.Parameters.AddWithValue("@leaseExpiry", leaseExpiry);
+        await uncertainCmd.ExecuteNonQueryAsync(ct);
+
         // Only idempotent expired claims are safe to auto-retry.
         using var cmd = _db.Connection.CreateCommand();
         cmd.CommandText = @"
 UPDATE commands
-SET status = 'pending',
+SET status = 'queued',
     claimed_by = NULL,
     claimed_at = NULL,
     claim_token = NULL
@@ -242,7 +345,7 @@ SELECT command_id, target_type, target_id, operation, payload, expires_at,
        preconditions, is_idempotent, status, claimed_by, claimed_at,
        claim_token, completed_at, outcome, created_at
 FROM commands
-WHERE status = 'claimed'
+WHERE status IN ('claimed', 'uncertain')
   AND claimed_at IS NOT NULL
   AND claimed_at < @leaseExpiry
 ORDER BY claimed_at ASC";
@@ -266,7 +369,7 @@ SELECT command_id, target_type, target_id, operation, payload, expires_at,
        preconditions, is_idempotent, status, claimed_by, claimed_at,
        claim_token, completed_at, outcome, created_at
 FROM commands
-WHERE status = 'pending'
+WHERE status = 'queued'
   AND expires_at > @now
 ORDER BY created_at ASC";
         cmd.Parameters.AddWithValue("@now", now);
@@ -311,7 +414,7 @@ ORDER BY claimed_at ASC";
             ExpiresAt = DateTimeOffset.Parse(reader.GetString(5)),
             Preconditions = reader.IsDBNull(6) ? null : reader.GetString(6),
             IsIdempotent = reader.GetInt32(7) == 1,
-            Status = reader.GetString(8),
+            Status = Enum.Parse<CommandStatus>(reader.GetString(8), ignoreCase: true),
             ClaimedBy = reader.IsDBNull(9) ? null : reader.GetString(9),
             ClaimedAt = reader.IsDBNull(10) ? null : DateTimeOffset.Parse(reader.GetString(10)),
             ClaimToken = reader.IsDBNull(11) ? null : reader.GetString(11),

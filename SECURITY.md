@@ -1,0 +1,68 @@
+# Security
+
+## Scope
+
+Corner Office Agent Cockpit is a local boss-themed multi-agent manager. The Office
+Control Engine runs on `http://127.0.0.1:5173` only and is never exposed to the
+network. Agents observe telemetry (read-only); observation is explicitly **not**
+control. Control commands flow through a durable, claim-fenced queue and require
+boss stamp decisions before dispatch.
+
+## Trust boundaries
+
+| Boundary | Trust model |
+|---|---|
+| Office SQLite database | Local, single writer; separate from the Agents Observe `observe.db` |
+| Event store | Events are untrusted telemetry; never treated as executable control instructions |
+| Provider adapters | Honest capability reporting; unsupported operations disabled with an explanation |
+| Control API | Localhost-only, CSRF-protected, per-install authorization placeholder |
+| Cross-session identity | Session → employee → project relationships enforced fail-closed |
+
+## Design principles
+
+- **Fail closed.** Unknown sessions, mismatched employee/project attribution, missing
+  grants, and ambiguous revisions are rejected rather than guessed.
+- **No fake success.** Command execution uses typed states
+  `queued → claimed → dispatched → acknowledged → verified`, or
+  `failed / expired / uncertain / unsupported`. Only `verified` is terminal success;
+  `dispatched` and `acknowledged` are never reported as success. Uncertain
+  non-idempotent claims are never auto-retried.
+- **Immutable, append-only audit.** Approvals are stamped against a target revision
+  fingerprint; decisions are recorded separately from dispatch and verified outcome.
+- **Atomic, recoverable schema.** Versioned transactional migrations with
+  `schema_migrations` tracking; each migration applies in its own transaction.
+- **Claim-token fencing.** Command completion requires the current claim token, so a
+  stale worker cannot complete a newer claim. Non-idempotent expired claims become
+  `uncertain` and require operator review.
+
+## Key enforcement points
+
+- **EventStore.AppendAsync** validates that an event's `employee_id` and `project_id`
+  match the session's authoritative records, rejecting cross-project attribution.
+  Cursor allocation runs inside a transaction with a `UNIQUE(session_id, cursor)`
+  guard so concurrent appends cannot share a cursor; a retry loop handles contention.
+- **PermissionPolicy** uses an explicit action allowlist, requires grant verification
+  through `IGrantStore` (synchronously denies when a grant store is configured),
+  restricts Specialist to recognized domain actions, and fails closed on missing
+  grants/principal/store.
+- **ApprovalStore** upserts `target_revisions` with strict greater-than on
+  `updated_at` to prevent backdated authority restoration; `IsStaleAsync` fails closed
+  on unknown or ambiguous targets.
+- **CommandQueue** completes only with a matching claim token; `ReconcileStaleClaimsAsync`
+  resets only idempotent claims and transitions non-idempotent ones to `uncertain`.
+- **Scheduler** canonicalizes worktree paths before comparison and reserves them
+  atomically via a `UNIQUE(worktree_path)` index where `released_at IS NULL`.
+
+## Reporting
+
+Security concerns should be raised through the repository's issue tracker or directly
+with the project Owner. Do not disclose potential vulnerabilities in public comments
+until they have been triaged.
+
+## Limitations
+
+- Per-install authorization for control endpoints is a documented placeholder; the
+  deployment layer must enforce it before mutating endpoints are exposed beyond the
+  local operator.
+- `start_resume`, `gate`, `cancel`, `message`, and `acknowledge` are not yet
+  implemented against provider-native control surfaces; they are reported unsupported.

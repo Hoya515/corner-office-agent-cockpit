@@ -29,7 +29,7 @@ public class CommandQueueReconciliationTests : IClassFixture<DatabaseTestFixture
 
         var claimed = await queue.ClaimNextDueAsync("worker-1");
         Assert.NotNull(claimed);
-        Assert.Equal("claimed", claimed.Status);
+        Assert.Equal(CommandStatus.Claimed, claimed.Status);
 
         // Lease expires.
         await Task.Delay(150);
@@ -38,7 +38,7 @@ public class CommandQueueReconciliationTests : IClassFixture<DatabaseTestFixture
         Assert.Single(reclaimed);
         Assert.Equal("cmd-idem", reclaimed[0].CommandId);
         Assert.True(reclaimed[0].IsIdempotent);
-        Assert.Equal("pending", reclaimed[0].Status);
+        Assert.Equal(CommandStatus.Queued, reclaimed[0].Status);
 
         // Safe to reclaim.
         var again = await queue.ClaimNextDueAsync("worker-2");
@@ -81,7 +81,7 @@ public class CommandQueueReconciliationTests : IClassFixture<DatabaseTestFixture
         Assert.Single(stale);
         Assert.Equal("cmd-nonidem", stale[0].CommandId);
         Assert.False(stale[0].IsIdempotent);
-        Assert.Equal("claimed", stale[0].Status);
+        Assert.Equal(CommandStatus.Uncertain, stale[0].Status);
     }
 
     [Fact]
@@ -339,7 +339,7 @@ public class CommandQueueReconciliationTests : IClassFixture<DatabaseTestFixture
         Assert.Single(stale);
         Assert.Equal("cmd-nonidem-fence", stale[0].CommandId);
         Assert.False(stale[0].IsIdempotent);
-        Assert.Equal("claimed", stale[0].Status);
+        Assert.Equal(CommandStatus.Uncertain, stale[0].Status);
     }
 
     [Fact]
@@ -364,7 +364,7 @@ public class CommandQueueReconciliationTests : IClassFixture<DatabaseTestFixture
         // ListStaleClaimsAsync should not change the status.
         var stale = await queue.ListStaleClaimsAsync();
         Assert.Single(stale);
-        Assert.Equal("claimed", stale[0].Status);
+        Assert.Equal(CommandStatus.Claimed, stale[0].Status);
 
         // ReconcileStaleClaimsAsync should NOT reset the non-idempotent one.
         var reclaimed = await queue.ReconcileStaleClaimsAsync();

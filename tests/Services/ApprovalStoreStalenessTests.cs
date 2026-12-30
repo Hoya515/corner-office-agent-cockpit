@@ -300,12 +300,15 @@ public class ApprovalStoreStalenessTests : IClassFixture<DatabaseTestFixture>
     }
 
     [Fact]
-    public async Task Equal_utc_timestamps_use_approval_id_tie_breaker()
+    public async Task Equal_utc_timestamps_first_write_wins()
     {
         using var db = _fixture.CreateDatabase();
         var store = new ApprovalStore(db);
 
         // Same UTC instant for both requests — genuinely ambiguous chronology.
+        // The first approval written becomes the authoritative current revision;
+        // the upsert uses strict greater-than, so equal timestamps do not
+        // overwrite.
         var sameInstant = new DateTimeOffset(2027, 02, 20, 12, 0, 0, TimeSpan.Zero);
 
         await store.CreateApprovalAsync(new ApprovalRequest
@@ -327,15 +330,13 @@ public class ApprovalStoreStalenessTests : IClassFixture<DatabaseTestFixture>
             RequestedBy = "employee-2",
         });
 
-        // approval_id DESC tie-breaker makes "approval-zzz" the current one.
-        // approval-aaa is stale because its fingerprint differs from current.
-        Assert.True(await store.IsStaleAsync("approval-aaa"));
-        Assert.False(await store.IsStaleAsync("approval-zzz"));
+        // First write (approval-aaa) wins the tie; approval-zzz is stale.
+        Assert.False(await store.IsStaleAsync("approval-aaa"));
+        Assert.True(await store.IsStaleAsync("approval-zzz"));
 
-        // DOCUMENTED LIMITATION: the approval_id tie-breaker does not establish
-        // revision order. Two requests with the same instant but different
-        // revisions are genuinely ambiguous; external coordination is needed
-        // to disambiguate.
+        // DOCUMENTED LIMITATION: Two requests with the same instant but different
+        // revisions are genuinely ambiguous; external coordination is needed to
+        // disambiguate which is authoritative.
     }
 
     [Fact]
@@ -373,5 +374,116 @@ public class ApprovalStoreStalenessTests : IClassFixture<DatabaseTestFixture>
 
         var decision = await store.GetDecisionAsync("unknown");
         Assert.Null(decision);
+    }
+
+    [Fact]
+    public async Task Empty_fingerprint_is_rejected_on_create()
+    {
+        using var db = _fixture.CreateDatabase();
+        var store = new ApprovalStore(db);
+
+        // Ambiguous (empty) revision fingerprint must be rejected.
+        var ex = await Assert.ThrowsAsync<ArgumentException>(() =>
+            store.CreateApprovalAsync(new ApprovalRequest
+            {
+                ApprovalId = "approval-empty",
+                TargetType = "task",
+                TargetId = "task-1",
+                TargetRevisionFingerprint = "",
+                RequestedBy = "employee-1",
+            }));
+
+        Assert.Contains("revision fingerprint is required", ex.Message);
+    }
+
+    [Fact]
+    public async Task Backdated_request_does_not_restore_outdated_authority()
+    {
+        using var db = _fixture.CreateDatabase();
+        var store = new ApprovalStore(db);
+
+        // First request at sha-new (later time).
+        await store.CreateApprovalAsync(new ApprovalRequest
+        {
+            ApprovalId = "approval-new",
+            TargetType = "task",
+            TargetId = "task-1",
+            TargetRevisionFingerprint = "sha-new",
+            RequestedAt = new DateTimeOffset(2027, 1, 15, 12, 0, 0, TimeSpan.Zero),
+            RequestedBy = "employee-1",
+        });
+
+        // Backdated request at sha-old (earlier time) should NOT overwrite authority.
+        await store.CreateApprovalAsync(new ApprovalRequest
+        {
+            ApprovalId = "approval-backdated",
+            TargetType = "task",
+            TargetId = "task-1",
+            TargetRevisionFingerprint = "sha-old",
+            RequestedAt = new DateTimeOffset(2027, 1, 1, 12, 0, 0, TimeSpan.Zero),
+            RequestedBy = "employee-1",
+        });
+
+        // The backdated request itself is stale (its fingerprint != current).
+        Assert.True(await store.IsStaleAsync("approval-backdated"));
+
+        // The original request is still current (not stale).
+        Assert.False(await store.IsStaleAsync("approval-new"));
+    }
+
+    [Fact]
+    public async Task Changed_revision_invalidates_previous_approval_authority()
+    {
+        using var db = _fixture.CreateDatabase();
+        var store = new ApprovalStore(db);
+
+        // Request at sha-original.
+        await store.CreateApprovalAsync(new ApprovalRequest
+        {
+            ApprovalId = "approval-original",
+            TargetType = "task",
+            TargetId = "task-1",
+            TargetRevisionFingerprint = "sha-original",
+            RequestedAt = new DateTimeOffset(2027, 1, 15, 10, 0, 0, TimeSpan.Zero),
+            RequestedBy = "employee-1",
+        });
+
+        // Request at sha-updated (newer time, different fingerprint).
+        await store.CreateApprovalAsync(new ApprovalRequest
+        {
+            ApprovalId = "approval-updated",
+            TargetType = "task",
+            TargetId = "task-1",
+            TargetRevisionFingerprint = "sha-updated",
+            RequestedAt = new DateTimeOffset(2027, 1, 15, 11, 0, 0, TimeSpan.Zero),
+            RequestedBy = "employee-1",
+        });
+
+        // The original approval is now stale (target moved on).
+        Assert.True(await store.IsStaleAsync("approval-original"));
+
+        // The updated approval is current.
+        Assert.False(await store.IsStaleAsync("approval-updated"));
+    }
+
+    [Fact]
+    public async Task No_authoritative_revision_for_target_is_stale_fail_closed()
+    {
+        using var db = _fixture.CreateDatabase();
+        var store = new ApprovalStore(db);
+
+        // Directly insert an approval request without going through
+        // CreateApprovalAsync (which populates target_revisions). This simulates
+        // a pre-migration row that has no authoritative revision record.
+        using var cmd = db.Connection.CreateCommand();
+        cmd.CommandText = @"
+INSERT INTO approval_requests (approval_id, target_type, target_id,
+    target_revision_fingerprint, requested_by, requested_at)
+VALUES ('approval-orphan', 'task', 'task-1', 'sha-orphan', 'employee-1',
+    '2027-01-15T12:00:00Z')";
+        await cmd.ExecuteNonQueryAsync();
+
+        // No target_revisions entry exists, so fail closed: stale.
+        Assert.True(await store.IsStaleAsync("approval-orphan"));
     }
 }
