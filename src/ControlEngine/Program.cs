@@ -28,6 +28,18 @@ builder.Services.AddSingleton<ICommandQueue, CommandQueue>();
 builder.Services.AddSingleton<PermissionPolicy>();
 builder.Services.AddSingleton<Scheduler>();
 
+// Phase 1: local foundation services.
+builder.Services.AddSingleton<ProjectService>();
+builder.Services.AddSingleton<EmployeeService>();
+builder.Services.AddSingleton<SessionService>();
+builder.Services.AddSingleton<TaskService>();
+builder.Services.AddSingleton<RunService>();
+builder.Services.AddSingleton<RecoveryService>(sp => new RecoveryService(
+    sp.GetRequiredService<OfficeDatabase>(),
+    sp.GetRequiredService<IEventStore>(),
+    sp.GetRequiredService<IApprovalStore>(),
+    sp.GetRequiredService<ICommandQueue>()));
+
 // Provider adapters (telemetry-only observe; Claude Code local control).
 builder.Services.AddSingleton<IProviderAdapter, ObserveAdapter>();
 builder.Services.AddSingleton<IProviderAdapter, ClaudeCodeAdapter>();

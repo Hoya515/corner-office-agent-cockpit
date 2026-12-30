@@ -11,9 +11,9 @@ public sealed class Employee
     public string Title { get; init; } = string.Empty;
     public Role Role { get; init; }
     public string? AvatarHint { get; init; } // subtle avatar, avoiding cute anthropomorphism
-    public DateTime HiredOn { get; init; } = DateTime.UtcNow;
+    public DateTimeOffset HiredOn { get; init; } = DateTimeOffset.UtcNow;
     public DateTimeOffset CreatedAt { get; init; } = DateTimeOffset.UtcNow;
-    public bool IsArchived { get; init; }
+    public bool IsArchived { get; set; }
 
     public string RoleTitle => string.IsNullOrEmpty(Title) ? Role.Title() : Title;
 }
@@ -33,6 +33,7 @@ public sealed class Project
     public string? Roadmap { get; init; }
     public string? Policies { get; init; }
     public decimal? Budget { get; init; }
+    public bool IsArchived { get; set; }
     public DateTimeOffset CreatedAt { get; init; } = DateTimeOffset.UtcNow;
 }
 
