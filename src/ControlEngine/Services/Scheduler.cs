@@ -127,15 +127,19 @@ public sealed class Scheduler
 
     private string? CanonicalizeTaskWorktree(CockpitTask task)
     {
-        if (string.IsNullOrEmpty(task.Worktree))
-            return null;
-        try { return CanonicalizeWorktreePath(task.Worktree); }
-        catch
+        if (task.Worktree == null)
+            return null; // no worktree assigned — valid
+
+        if (string.IsNullOrWhiteSpace(task.Worktree))
         {
-            // An invalid path can never be reserved safely — fail closed by
-            // returning a sentinel that matches nothing real.
-            return $"__invalid_worktree_path__{Guid.NewGuid():N}";
+            // R2-008: Reject empty or whitespace-only worktree paths — do not mask them.
+            throw new ArgumentException("Worktree path must not be empty.", nameof(task.Worktree));
         }
+
+        // R2-008: Reject invalid worktree paths — do not mask them with a
+        // sentinel. Canonicalization failures (invalid characters, malformed
+        // paths) propagate so the caller must address them explicitly.
+        return CanonicalizeWorktreePath(task.Worktree);
     }
 
     /// <summary>

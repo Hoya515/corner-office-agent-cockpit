@@ -1,6 +1,7 @@
 namespace CornerOffice.Cockpit.Engine.Data;
 
 using Microsoft.Data.Sqlite;
+using System.Text;
 
 /// <summary>
 /// Runs versioned, transactional SQLite migrations.
@@ -105,10 +106,27 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
         using var tx = _connection.BeginTransaction();
         try
         {
-            using var cmd = _connection.CreateCommand();
-            cmd.Transaction = tx;
-            cmd.CommandText = migration.UpSql;
-            await cmd.ExecuteNonQueryAsync(ct);
+            // Execute each statement individually so that idempotent DDL
+            // (e.g. ALTER TABLE ADD COLUMN on an existing column) can be
+            // retried or skipped without rolling back the whole migration.
+            foreach (var statement in SplitSqlStatements(migration.UpSql))
+            {
+                if (string.IsNullOrWhiteSpace(statement))
+                    continue;
+
+                using var cmd = _connection.CreateCommand();
+                cmd.Transaction = tx;
+                cmd.CommandText = statement;
+                try
+                {
+                    await cmd.ExecuteNonQueryAsync(ct);
+                }
+                catch (SqliteException ex) when (IsDuplicateColumnOrIndex(ex))
+                {
+                    // Idempotent DDL: column or index already exists — skip.
+                    continue;
+                }
+            }
 
             using var insertCmd = _connection.CreateCommand();
             insertCmd.Transaction = tx;
@@ -134,5 +152,94 @@ VALUES (@version, @name, @appliedAt)";
             tx.Rollback();
             throw;
         }
+    }
+
+    /// <summary>
+    /// Splits a SQL script into individual statements on semicolons that are
+    /// not inside string literals or SQL comments (-- to end of line).
+    /// Suitable for simple DDL scripts.
+    /// </summary>
+    private static IEnumerable<string> SplitSqlStatements(string sql)
+    {
+        var statements = new List<string>();
+        var current = new StringBuilder();
+        bool inString = false;
+        char stringDelimiter = '\0';
+        bool inLineComment = false;
+
+        for (int i = 0; i < sql.Length; i++)
+        {
+            char c = sql[i];
+
+            if (inLineComment)
+            {
+                current.Append(c);
+                if (c == '\n' || c == '\r')
+                    inLineComment = false;
+                continue;
+            }
+
+            if (inString)
+            {
+                current.Append(c);
+                if (c == stringDelimiter)
+                {
+                    // Check for escaped delimiter
+                    if (i + 1 < sql.Length && sql[i + 1] == stringDelimiter)
+                    {
+                        current.Append(sql[++i]);
+                    }
+                    else
+                    {
+                        inString = false;
+                    }
+                }
+                continue;
+            }
+
+            // Detect start of a SQL line comment (--).
+            if (c == '-' && i + 1 < sql.Length && sql[i + 1] == '-')
+            {
+                inLineComment = true;
+                current.Append(c);
+                current.Append(sql[++i]);
+                continue;
+            }
+
+            if (c == '\'' || c == '"')
+            {
+                inString = true;
+                stringDelimiter = c;
+                current.Append(c);
+                continue;
+            }
+
+            if (c == ';')
+            {
+                statements.Add(current.ToString());
+                current.Clear();
+                continue;
+            }
+
+            current.Append(c);
+        }
+
+        var remainder = current.ToString().Trim();
+        if (remainder.Length > 0)
+            statements.Add(remainder);
+
+        return statements;
+    }
+
+    /// <summary>
+    /// Returns true when the SQLite exception is a duplicate column or index
+    /// error, indicating idempotent DDL that can be skipped.
+    /// </summary>
+    private static bool IsDuplicateColumnOrIndex(SqliteException ex)
+    {
+        var msg = (ex.Message ?? string.Empty).ToLowerInvariant();
+        return msg.Contains("duplicate column")
+            || msg.Contains("duplicate index")
+            || msg.Contains("already exists");
     }
 }

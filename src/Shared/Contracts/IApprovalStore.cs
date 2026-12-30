@@ -118,6 +118,15 @@ public interface ICommandQueue
         CancellationToken ct = default);
 
     /// <summary>
+    /// Recovers commands stuck in dispatched or acknowledged state after a
+    /// worker interruption or restart. Commands in these intermediate states
+    /// may have had their external effect partially performed. Idempotent
+    /// commands are reset to queued (safe to retry); non-idempotent commands
+    /// are transitioned to uncertain (operator review required).
+    /// </summary>
+    Task<IReadOnlyList<Command>> RecoverInterruptedCommandsAsync(CancellationToken ct = default);
+
+    /// <summary>
     /// Lists all expired claims (idempotent and non-idempotent) without modifying
     /// them. Non-idempotent entries require operator reconciliation before retry.
     /// </summary>

@@ -42,22 +42,18 @@ public sealed class PermissionPolicy
     /// Synchronously evaluates whether a role is permitted to perform an action
     /// in a given scope, given the provider's actual capabilities.
     ///
-    /// P0-QA-001: When an IGrantStore is configured, synchronous evaluation
-    /// cannot perform the async grant check and therefore denies. Use
-    /// EvaluateAsync for grant-aware evaluation.
+    /// R2-001: The synchronous evaluator CANNOT perform authoritative grant
+    /// verification (it cannot await IGrantStore). Therefore it MUST always
+    /// deny — authorization without authoritative grants is prohibited.
+    /// Use EvaluateAsync for grant-aware evaluation that consults the grant store.
     /// </summary>
     public (bool Permitted, string Reason) Evaluate(Role role, string action,
         string scope, ProviderCapability providerCapabilities)
     {
-        // P0-QA-001: Grant verification is mandatory. The synchronous overload
-        // cannot await the grant store, so when a grant store is configured it
-        // must deny rather than bypass grant verification.
-        if (_grantStore is not null)
-        {
-            return (false, "Synchronous evaluation bypasses grant verification; use EvaluateAsync for grant-aware authorization.");
-        }
-
-        return EvaluateCore(role, action, scope, providerCapabilities, grantRequired: false);
+        // R2-001: Synchronous evaluation cannot verify grants. Deny always.
+        return (false,
+            "Synchronous evaluation cannot perform authoritative grant verification; " +
+            "use EvaluateAsync for grant-aware authorization.");
     }
 
     /// <summary>
@@ -70,52 +66,6 @@ public sealed class PermissionPolicy
     {
         return await EvaluateCoreAsync(principalId, role, action, scope,
             providerCapabilities, grantRequired: true, ct);
-    }
-
-    private (bool Permitted, string Reason) EvaluateCore(Role role, string action,
-        string scope, ProviderCapability providerCapabilities, bool grantRequired)
-    {
-        // Layer 1: Action allowlist — deny any action not explicitly recognized.
-        if (!RecognizedActions.Contains(action))
-        {
-            return (false, $"Action '{action}' is not recognized; denied by action allowlist.");
-        }
-
-        // Reject null/empty scope up front: fail closed.
-        if (string.IsNullOrEmpty(scope))
-        {
-            return (false, $"Scope is required for action '{action}'; empty scopes are denied.");
-        }
-
-        // Layer 2: Native provider permissions are always authoritative.
-        var providerRequired = RequiredProviderCapability(action);
-        if (providerRequired != ProviderCapability.None &&
-            !providerCapabilities.HasFlag(providerRequired))
-        {
-            return (false, $"Provider does not support '{action}'; native permission restriction is authoritative.");
-        }
-
-        // Layer 3: Role preset evaluation.
-        (bool Permitted, string Reason) roleCheck = role switch
-        {
-            Role.Intern => EvaluateIntern(action, scope),
-            Role.Associate => EvaluateAssociate(action, scope),
-            Role.Senior => EvaluateSenior(action, scope),
-            Role.Specialist => EvaluateSpecialist(action, scope),
-            Role.TeamLead => EvaluateTeamLead(action, scope),
-            _ => (false, $"Unknown role {role}; denied.")
-        };
-
-        if (!roleCheck.Permitted)
-            return roleCheck;
-
-        // Layer 4: Grant verification (mandatory when required).
-        if (grantRequired && _grantStore is null)
-        {
-            return (false, "No grant store configured; authorization denied (fail closed).");
-        }
-
-        return roleCheck;
     }
 
     private async Task<(bool Permitted, string Reason)> EvaluateCoreAsync(string principalId,

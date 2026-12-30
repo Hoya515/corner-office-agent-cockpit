@@ -63,22 +63,39 @@ VALUES (@id, @targetType, @targetId, @targetRevisionFingerprint,
             cmd.Parameters.AddWithValue("@requestedAt", ToUtcString(request.RequestedAt));
             await cmd.ExecuteNonQueryAsync(ct);
 
+            // Determine the next revision_sequence for this target (independent
+            // of timestamps — establishes authoritative revision state without
+            // relying on requested_at ordering).
+            using var seqCmd = _db.Connection.CreateCommand();
+            seqCmd.Transaction = tx;
+            seqCmd.CommandText = @"
+SELECT COALESCE(MAX(revision_sequence), 0) + 1
+FROM target_revisions
+WHERE target_type = @targetType AND target_id = @targetId";
+            seqCmd.Parameters.AddWithValue("@targetType", request.TargetType);
+            seqCmd.Parameters.AddWithValue("@targetId", request.TargetId);
+            var nextSequence = Convert.ToInt64(await seqCmd.ExecuteScalarAsync(ct));
+
             // Update the authoritative target revision only when the new request's
-            // requested_at is newer than the existing revision. This prevents
-            // backdated requests from restoring outdated approval authority.
+            // requested_at is strictly newer than the existing revision. Equal
+            // timestamps with conflicting fingerprints are rejected — the first
+            // write wins, preserving authoritative state without relying on
+            // timestamp tie-breaking.
             using var upsertCmd = _db.Connection.CreateCommand();
             upsertCmd.Transaction = tx;
             upsertCmd.CommandText = @"
-INSERT INTO target_revisions (target_type, target_id, current_revision_fingerprint, updated_at)
-VALUES (@targetType, @targetId, @targetRevisionFingerprint, @requestedAt)
+INSERT INTO target_revisions (target_type, target_id, current_revision_fingerprint, updated_at, revision_sequence)
+VALUES (@targetType, @targetId, @targetRevisionFingerprint, @requestedAt, @revisionSequence)
 ON CONFLICT(target_type, target_id) DO UPDATE SET
     current_revision_fingerprint = @targetRevisionFingerprint,
-    updated_at = @requestedAt
+    updated_at = @requestedAt,
+    revision_sequence = @revisionSequence
 WHERE excluded.updated_at > target_revisions.updated_at";
             upsertCmd.Parameters.AddWithValue("@targetType", request.TargetType);
             upsertCmd.Parameters.AddWithValue("@targetId", request.TargetId);
             upsertCmd.Parameters.AddWithValue("@targetRevisionFingerprint", request.TargetRevisionFingerprint);
             upsertCmd.Parameters.AddWithValue("@requestedAt", ToUtcString(request.RequestedAt));
+            upsertCmd.Parameters.AddWithValue("@revisionSequence", nextSequence);
             await upsertCmd.ExecuteNonQueryAsync(ct);
 
             tx.Commit();

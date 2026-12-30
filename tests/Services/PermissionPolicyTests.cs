@@ -1,4 +1,5 @@
 using CornerOffice.Cockpit.Shared;
+using CornerOffice.Cockpit.Shared.Contracts;
 using CornerOffice.Cockpit.Engine.Services;
 using Xunit;
 
@@ -6,93 +7,137 @@ namespace CornerOffice.Cockpit.Tests.Services;
 
 public class PermissionPolicyTests
 {
-    private readonly PermissionPolicy _policy = new();
+    // R2-001: The synchronous evaluator cannot perform authoritative grant
+    // verification, so it MUST always deny. Use EvaluateAsync for grant-aware
+    // evaluation that consults the grant store.
+    private readonly PermissionPolicy _policy = new(grantStore: null);
 
     [Fact]
-    public void Intern_read_only_within_scope_is_permitted()
+    public void Sync_evaluate_always_denies_no_grant_store()
     {
-        var (permitted, reason) = _policy.Evaluate(Role.Intern, "read", "assigned",
+        // Every role/action/scope combination must be denied by the sync
+        // evaluator because it cannot verify grants authoritatively.
+        var (internRead, internReason) = _policy.Evaluate(Role.Intern, "read", "assigned",
             ProviderCapability.Observe);
-        Assert.True(permitted);
-        Assert.Contains("read-only", reason);
-    }
+        Assert.False(internRead);
+        Assert.Contains("grant verification", internReason);
 
-    [Fact]
-    public void Intern_mutation_without_explicit_authorization_is_denied()
-    {
-        var (permitted, reason) = _policy.Evaluate(Role.Intern, "delete", "assigned",
-            ProviderCapability.Cancel);
-        Assert.False(permitted);
-        Assert.Contains("explicit authorization", reason);
-    }
-
-    [Fact]
-    public void Associate_non_critical_write_within_scope_is_permitted()
-    {
-        var (permitted, reason) = _policy.Evaluate(Role.Associate, "edit", "non-critical",
+        var (seniorBuild, _) = _policy.Evaluate(Role.Senior, "build", "project",
             ProviderCapability.None);
-        Assert.True(permitted);
-    }
+        Assert.False(seniorBuild);
 
-    [Fact]
-    public void Associate_export_requires_stamp()
-    {
-        var (permitted, reason) = _policy.Evaluate(Role.Associate, "export", "non-critical",
+        var (specialistOcr, _) = _policy.Evaluate(Role.Specialist, "ocr", "ocr-domain",
             ProviderCapability.None);
-        Assert.False(permitted);
-        Assert.Contains("stamp", reason);
-    }
+        Assert.False(specialistOcr);
 
-    [Fact]
-    public void Senior_autonomous_within_project_is_permitted()
-    {
-        var (permitted, reason) = _policy.Evaluate(Role.Senior, "build", "project",
+        var (teamLeadDelegate, _) = _policy.Evaluate(Role.TeamLead, "delegate", "team",
             ProviderCapability.None);
-        Assert.True(permitted);
+        Assert.False(teamLeadDelegate);
+
+        var (unknownRole, _) = _policy.Evaluate((Role)99, "read", "assigned",
+            ProviderCapability.None);
+        Assert.False(unknownRole);
     }
 
     [Fact]
-    public void Senior_deploy_requires_stamp()
+    public void Sync_evaluate_denies_unknown_action()
     {
-        var (permitted, reason) = _policy.Evaluate(Role.Senior, "deploy", "project",
+        var (permitted, reason) = _policy.Evaluate(Role.Senior, "nuke_orbit", "project",
             ProviderCapability.None);
         Assert.False(permitted);
-        Assert.Contains("stamp", reason);
+        Assert.Contains("grant verification", reason);
     }
 
     [Fact]
-    public void Provider_capability_is_authoritative()
+    public void Sync_evaluate_denies_empty_scope()
     {
-        // Even a Senior cannot start_resume if the provider doesn't support it.
-        var (permitted, reason) = _policy.Evaluate(Role.Senior, "start_resume", "project",
+        var (permitted, reason) = _policy.Evaluate(Role.Senior, "read", "",
             ProviderCapability.None);
+        Assert.False(permitted);
+        Assert.Contains("grant verification", reason);
+    }
+
+    [Fact]
+    public async Task Async_evaluate_without_grant_store_denies()
+    {
+        var policy = new PermissionPolicy(grantStore: null);
+        var (permitted, reason) = await policy.EvaluateAsync("employee-1", Role.Senior,
+            "build", "project", ProviderCapability.None);
+        Assert.False(permitted);
+        Assert.Contains("No grant store configured", reason);
+    }
+
+    [Fact]
+    public async Task Async_evaluate_with_grant_store_denies_when_not_granted()
+    {
+        var policy = new PermissionPolicy(new DenyingGrantStore());
+        var (permitted, reason) = await policy.EvaluateAsync("employee-1", Role.Senior,
+            "build", "project", ProviderCapability.None);
+        Assert.False(permitted);
+        Assert.Contains("No authoritative grant", reason);
+    }
+
+    [Fact]
+    public async Task Async_evaluate_with_grant_store_permits_when_granted()
+    {
+        var policy = new PermissionPolicy(new PermittingGrantStore());
+        var (permitted, reason) = await policy.EvaluateAsync("employee-1", Role.Senior,
+            "build", "project", ProviderCapability.None);
+        Assert.True(permitted);
+        Assert.Contains("Senior: autonomous work", reason);
+    }
+
+    [Fact]
+    public async Task Async_evaluate_denies_empty_principal()
+    {
+        var policy = new PermissionPolicy(new PermittingGrantStore());
+        var (permitted, reason) = await policy.EvaluateAsync("", Role.Senior, "build",
+            "project", ProviderCapability.None);
+        Assert.False(permitted);
+        Assert.Contains("Principal is required", reason);
+    }
+
+    [Fact]
+    public async Task Async_evaluate_denies_empty_scope()
+    {
+        var policy = new PermissionPolicy(new PermittingGrantStore());
+        var (permitted, reason) = await policy.EvaluateAsync("employee-1", Role.Senior,
+            "build", "", ProviderCapability.None);
+        Assert.False(permitted);
+        Assert.Contains("Scope is required", reason);
+    }
+
+    [Fact]
+    public async Task Async_evaluate_denies_unknown_action()
+    {
+        var policy = new PermissionPolicy(new PermittingGrantStore());
+        var (permitted, reason) = await policy.EvaluateAsync("employee-1", Role.Senior,
+            "nuke_orbit", "project", ProviderCapability.None);
+        Assert.False(permitted);
+        Assert.Contains("not recognized", reason);
+    }
+
+    [Fact]
+    public async Task Async_evaluate_denies_provider_capability_missing()
+    {
+        var policy = new PermissionPolicy(new PermittingGrantStore());
+        var (permitted, reason) = await policy.EvaluateAsync("employee-1", Role.Senior,
+            "start_resume", "project", ProviderCapability.None);
         Assert.False(permitted);
         Assert.Contains("native permission restriction", reason);
     }
 
-    [Fact]
-    public void Specialist_within_domain_is_permitted_outside_domain_denied()
+    // A grant store that denies every grant — used to verify fail-closed behavior.
+    private sealed class DenyingGrantStore : IGrantStore
     {
-        var (within, withinReason) = _policy.Evaluate(Role.Specialist, "ocr", "ocr-domain",
-            ProviderCapability.None);
-        Assert.True(within);
-
-        var (outside, outsideReason) = _policy.Evaluate(Role.Specialist, "deploy", "project",
-            ProviderCapability.None);
-        Assert.False(outside);
-        Assert.Contains("not within any recognized specialist domain", outsideReason);
+        public Task<bool> IsGrantedAsync(string principalId, string scope, string action,
+            CancellationToken ct = default) => Task.FromResult(false);
     }
 
-    [Fact]
-    public void TeamLead_supervision_permitted_structural_change_requires_stamp()
+    // A grant store that grants every request — used to verify grant-aware path.
+    private sealed class PermittingGrantStore : IGrantStore
     {
-        var (supervise, _) = _policy.Evaluate(Role.TeamLead, "delegate", "team",
-            ProviderCapability.None);
-        Assert.True(supervise);
-
-        var (spawn, reason) = _policy.Evaluate(Role.TeamLead, "spawn", "team",
-            ProviderCapability.None);
-        Assert.False(spawn);
-        Assert.Contains("stamp", reason);
+        public Task<bool> IsGrantedAsync(string principalId, string scope, string action,
+            CancellationToken ct = default) => Task.FromResult(true);
     }
 }

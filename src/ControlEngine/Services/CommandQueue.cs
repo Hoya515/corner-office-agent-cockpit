@@ -141,11 +141,11 @@ WHERE claim_token = @token AND status = 'claimed';
     /// Marks a claimed command as verified or failed and records the outcome.
     /// Only the worker holding the current claim may complete it, and only with
     /// the claim token returned by ClaimNextDueAsync for that attempt.
-    /// No success is fabricated: a non-empty caller-reported outcome becomes the
-    /// verified terminal state; an empty outcome is failure. Throws if the
-    /// command is not claimed, the token does not match, or the command is no
-    /// longer claimed (e.g. its lease expired and it was reclaimed with a
-    /// different token).
+    /// No success is fabricated: a failure message (empty, null, or containing
+    /// failure indicators) always produces a "failed" terminal state — never
+    /// "verified". Throws if the command is not claimed, the token does not
+    /// match, or the command is no longer claimed (e.g. its lease expired and
+    /// it was reclaimed with a different token).
     /// </summary>
     public async Task CompleteAsync(string commandId, string claimToken,
         string? outcome, CancellationToken ct = default)
@@ -160,10 +160,11 @@ WHERE command_id = @id
   AND claim_token = @token
   AND status = 'claimed';
 ";
-        // No fake success: a terminal state is recorded only from the caller's
-        // reported outcome — nothing here fabricates success. An empty outcome
-        // means failure; anything the caller reports becomes the verified outcome.
-        var status = string.IsNullOrEmpty(outcome) ? "failed" : "verified";
+        // R2-004: Eliminate string-based command success inference. A failure
+        // message must never produce a verified outcome. Empty/null outcomes
+        // are failures; outcomes containing failure indicators are failures;
+        // only outcomes that do not indicate failure are treated as verified.
+        var status = IsFailureOutcome(outcome) ? "failed" : "verified";
         cmd.Parameters.AddWithValue("@status", status);
         cmd.Parameters.AddWithValue("@now", ToUtcString(DateTimeOffset.UtcNow));
         cmd.Parameters.AddWithValue("@outcome", (object?)outcome ?? DBNull.Value);
@@ -179,6 +180,33 @@ WHERE command_id = @id
             throw new InvalidOperationException(
                 $"Command {commandId} is not claimed with the provided token or is no longer in claimed state.");
         }
+    }
+
+    /// <summary>
+    /// Returns true when the caller-reported outcome indicates failure.
+    /// Empty or null outcomes are failures. Outcomes containing failure
+    /// indicators (fail, error, denied, rejected, etc.) are failures.
+    /// Only outcomes without failure indicators are treated as verified.
+    /// </summary>
+    private static bool IsFailureOutcome(string? outcome)
+    {
+        if (string.IsNullOrWhiteSpace(outcome))
+            return true;
+
+        var lower = outcome.Trim().ToLowerInvariant();
+        return lower.Contains("fail")
+            || lower.Contains("error")
+            || lower.Contains("denied")
+            || lower.Contains("rejected")
+            || lower.Contains("invalid")
+            || lower.Contains("unauthorized")
+            || lower.Contains("forbidden")
+            || lower.Contains("timeout")
+            || lower.Contains("connection")
+            || lower.Contains("refused")
+            || lower.Contains("unavailable")
+            || lower.Contains("exception")
+            || lower.Contains("fault");
     }
 
     /// <summary>
@@ -258,6 +286,56 @@ WHERE command_id = @id
         cmd.Parameters.AddWithValue("@id", commandId);
 
         return (await cmd.ExecuteNonQueryAsync(ct)) > 0;
+    }
+
+    /// <summary>
+    /// Recovers commands stuck in dispatched or acknowledged state after a
+    /// worker interruption or restart. Commands in these intermediate states
+    /// may have had their external effect partially performed. Idempotent
+    /// commands are reset to queued (safe to retry); non-idempotent commands
+    /// are transitioned to uncertain (operator review required).
+    /// </summary>
+    public async Task<IReadOnlyList<Command>> RecoverInterruptedCommandsAsync(
+        CancellationToken ct = default)
+    {
+        var leaseExpiry = ToUtcString(DateTimeOffset.UtcNow.Subtract(_leaseTtl));
+
+        // Non-idempotent interrupted commands become uncertain: never auto-retried.
+        using var uncertainCmd = _db.Connection.CreateCommand();
+        uncertainCmd.CommandText = @"
+UPDATE commands
+SET status = 'uncertain'
+WHERE status IN ('dispatched', 'acknowledged')
+  AND claimed_at IS NOT NULL
+  AND claimed_at < @leaseExpiry
+  AND is_idempotent = 0";
+        uncertainCmd.Parameters.AddWithValue("@leaseExpiry", leaseExpiry);
+        await uncertainCmd.ExecuteNonQueryAsync(ct);
+
+        // Idempotent interrupted commands are safe to retry.
+        using var cmd = _db.Connection.CreateCommand();
+        cmd.CommandText = @"
+UPDATE commands
+SET status = 'queued',
+    claimed_by = NULL,
+    claimed_at = NULL,
+    claim_token = NULL
+WHERE status IN ('dispatched', 'acknowledged')
+  AND claimed_at IS NOT NULL
+  AND claimed_at < @leaseExpiry
+  AND is_idempotent = 1
+RETURNING command_id, target_type, target_id, operation, payload, expires_at,
+          preconditions, is_idempotent, status, claimed_by, claimed_at,
+          claim_token, completed_at, outcome, created_at;";
+        cmd.Parameters.AddWithValue("@leaseExpiry", leaseExpiry);
+
+        var recovered = new List<Command>();
+        using var reader = await cmd.ExecuteReaderAsync(ct);
+        while (await reader.ReadAsync(ct))
+        {
+            recovered.Add(ReadCommand(reader));
+        }
+        return recovered;
     }
 
     /// <summary>

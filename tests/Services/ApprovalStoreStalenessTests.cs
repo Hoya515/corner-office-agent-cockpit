@@ -540,4 +540,110 @@ VALUES ('approval-orphan', 'task', 'task-1', 'sha-orphan', 'employee-1',
         // No target_revisions entry exists, so fail closed: stale.
         Assert.True(await store.IsStaleAsync("approval-orphan"));
     }
+
+    // R2-003: Conflicting approval revisions with identical timestamps are
+    // rejected; authoritative revision state is independent of request timestamps.
+
+    [Fact]
+    public async Task Identical_timestamps_first_write_wins_second_is_stale()
+    {
+        using var db = _fixture.CreateDatabase();
+        var store = new ApprovalStore(db);
+
+        var sameInstant = new DateTimeOffset(2027, 2, 20, 12, 0, 0, TimeSpan.Zero);
+
+        // First write at this instant becomes authoritative.
+        await store.CreateApprovalAsync(new ApprovalRequest
+        {
+            ApprovalId = "approval-first",
+            TargetType = "task",
+            TargetId = "task-1",
+            TargetRevisionFingerprint = "sha-first",
+            RequestedAt = sameInstant,
+            RequestedBy = "employee-1",
+        });
+
+        // Conflicting revision at the identical timestamp — must NOT overwrite.
+        await store.CreateApprovalAsync(new ApprovalRequest
+        {
+            ApprovalId = "approval-conflict",
+            TargetType = "task",
+            TargetId = "task-1",
+            TargetRevisionFingerprint = "sha-conflict",
+            RequestedAt = sameInstant,
+            RequestedBy = "employee-2",
+        });
+
+        // First write remains authoritative.
+        Assert.False(await store.IsStaleAsync("approval-first"));
+
+        // Conflicting revision is stale (fingerprint != current).
+        Assert.True(await store.IsStaleAsync("approval-conflict"));
+    }
+
+    [Fact]
+    public async Task Identical_timestamps_same_fingerprint_not_stale()
+    {
+        using var db = _fixture.CreateDatabase();
+        var store = new ApprovalStore(db);
+
+        var sameInstant = new DateTimeOffset(2027, 2, 20, 12, 0, 0, TimeSpan.Zero);
+
+        await store.CreateApprovalAsync(new ApprovalRequest
+        {
+            ApprovalId = "approval-a",
+            TargetType = "task",
+            TargetId = "task-1",
+            TargetRevisionFingerprint = "sha-same",
+            RequestedAt = sameInstant,
+            RequestedBy = "employee-1",
+        });
+        await store.CreateApprovalAsync(new ApprovalRequest
+        {
+            ApprovalId = "approval-b",
+            TargetType = "task",
+            TargetId = "task-1",
+            TargetRevisionFingerprint = "sha-same",
+            RequestedAt = sameInstant,
+            RequestedBy = "employee-2",
+        });
+
+        // Same fingerprint — neither is stale relative to the other.
+        Assert.False(await store.IsStaleAsync("approval-a"));
+        Assert.False(await store.IsStaleAsync("approval-b"));
+    }
+
+    [Fact]
+    public async Task Record_decision_on_conflicting_revision_same_timestamp_denied()
+    {
+        using var db = _fixture.CreateDatabase();
+        var store = new ApprovalStore(db);
+
+        var sameInstant = new DateTimeOffset(2027, 2, 20, 12, 0, 0, TimeSpan.Zero);
+
+        await store.CreateApprovalAsync(new ApprovalRequest
+        {
+            ApprovalId = "approval-current",
+            TargetType = "task",
+            TargetId = "task-1",
+            TargetRevisionFingerprint = "sha-current",
+            RequestedAt = sameInstant,
+            RequestedBy = "employee-1",
+        });
+        await store.CreateApprovalAsync(new ApprovalRequest
+        {
+            ApprovalId = "approval-stale",
+            TargetType = "task",
+            TargetId = "task-1",
+            TargetRevisionFingerprint = "sha-stale",
+            RequestedAt = sameInstant,
+            RequestedBy = "employee-2",
+        });
+
+        // The stale approval (conflicting revision, same timestamp) cannot be
+        // stamped — fail closed.
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            store.RecordDecisionAsync("approval-stale", "employee-1",
+                StampOutcome.Approved, "should not succeed"));
+    }
 }

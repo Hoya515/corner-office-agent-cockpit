@@ -163,26 +163,27 @@ public class PermissionPolicyGrantTests
     [Fact]
     public void Synchronous_Evaluate_with_grant_store_denies_bypass()
     {
-        // P0-QA-001: When a grant store is configured, synchronous evaluation
-        // cannot perform the async grant check and must deny rather than bypass.
+        // R2-001: Synchronous evaluation cannot perform authoritative grant
+        // verification — it always denies, even with a grant store configured.
         var policy = new PermissionPolicy(new TestGrantStore());
         var result = policy.Evaluate(Role.Intern, "read", "assigned-1",
             ProviderCapability.Observe);
 
         Assert.False(result.Permitted);
-        Assert.Contains("bypasses grant verification", result.Reason);
+        Assert.Contains("grant verification", result.Reason);
     }
 
     [Fact]
-    public void Synchronous_Evaluate_without_grant_store_uses_role_only()
+    public void Synchronous_Evaluate_without_grant_store_denies()
     {
-        // Without a grant store, sync Evaluate uses role-preset checks only.
+        // R2-001: Without a grant store, sync Evaluate also denies — it cannot
+        // verify grants authoritatively.
         var policy = new PermissionPolicy();
         var result = policy.Evaluate(Role.Intern, "read", "assigned-1",
             ProviderCapability.Observe);
 
-        Assert.True(result.Permitted);
-        Assert.Contains("Intern:", result.Reason);
+        Assert.False(result.Permitted);
+        Assert.Contains("grant verification", result.Reason);
     }
 
     [Fact]

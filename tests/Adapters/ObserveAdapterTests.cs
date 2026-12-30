@@ -79,4 +79,26 @@ public class ObserveAdapterTests
 
         Assert.Empty(events);
     }
+
+    // R2-006: Even when configured, read_events must be reported as unsupported
+    // because it is not yet implemented against a real observe.db or API.
+    [Fact]
+    public async Task Configured_read_events_is_unsupported_with_explanation()
+    {
+        var adapter = new ObserveAdapter(observeDbPath: "/tmp/observe.db");
+
+        var ops = await adapter.ListOperationsAsync();
+
+        var readEvents = Assert.Single(ops, o => o.Name == "read_events");
+        Assert.False(readEvents.Supported);
+        Assert.Contains("not yet implemented", readEvents.UnsupportedReason);
+        Assert.Contains("real observe.db or API", readEvents.UnsupportedReason);
+
+        // All control operations remain unsupported.
+        foreach (var op in ops)
+        {
+            Assert.False(op.Supported);
+            Assert.NotNull(op.UnsupportedReason);
+        }
+    }
 }

@@ -241,4 +241,52 @@ public class SchedulerTests
         Assert.False(canStart);
         Assert.Contains("unfulfilled", reason);
     }
+
+    // R2-008: Reject invalid worktree paths — do not mask them with a sentinel.
+
+    [Fact]
+    public void Invalid_worktree_path_is_rejected()
+    {
+        var task = new CockpitTask
+        {
+            TaskId = "task-1",
+            ProjectId = "proj-1",
+            Worktree = "\0invalid\0path" // contains null characters — invalid on Windows
+        };
+
+        Assert.Throws<ArgumentException>(() =>
+            _scheduler.EvaluateRunStart(task, Array.Empty<string>(), Array.Empty<string>()));
+    }
+
+    [Fact]
+    public void Empty_worktree_path_is_rejected()
+    {
+        var task = new CockpitTask
+        {
+            TaskId = "task-1",
+            ProjectId = "proj-1",
+            Worktree = ""
+        };
+
+        Assert.Throws<ArgumentException>(() =>
+            _scheduler.EvaluateRunStart(task, Array.Empty<string>(), Array.Empty<string>()));
+    }
+
+    [Fact]
+    public void Run_blocked_when_branch_names_differ_only_by_whitespace()
+    {
+        var task = new CockpitTask
+        {
+            TaskId = "task-1",
+            ProjectId = "proj-1",
+            Branch = " feature/abc " // leading/trailing whitespace — canonicalized to "feature/abc"
+        };
+
+        // Active branch "feature/abc" conflicts after trimming.
+        var (canStart, reason) = _scheduler.EvaluateRunStart(task,
+            Array.Empty<string>(), new[] { "feature/abc" });
+
+        Assert.False(canStart);
+        Assert.Contains("already active", reason);
+    }
 }
