@@ -1,5 +1,6 @@
 using CornerOffice.Cockpit.Engine.Data;
 using CornerOffice.Cockpit.Engine.Services;
+using CornerOffice.Cockpit.Shared;
 using CornerOffice.Cockpit.Shared.Models;
 using Xunit;
 
@@ -364,16 +365,69 @@ public class ApprovalStoreStalenessTests : IClassFixture<DatabaseTestFixture>
     }
 
     [Fact]
-    public async Task Record_dispatch_status_on_unknown_approval_is_no_op()
+    public async Task Record_dispatch_status_on_unknown_approval_throws_fail_closed()
     {
         using var db = _fixture.CreateDatabase();
         var store = new ApprovalStore(db);
 
-        // Should not throw; unknown approval simply has no decision to update.
-        await store.RecordDispatchStatusAsync("unknown", "dispatched", "success");
+        // Unknown approval is stale — fail closed.
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            store.RecordDispatchStatusAsync("unknown", "dispatched", "success"));
+    }
 
-        var decision = await store.GetDecisionAsync("unknown");
-        Assert.Null(decision);
+    [Fact]
+    public async Task Record_decision_on_stale_approval_throws_fail_closed()
+    {
+        using var db = _fixture.CreateDatabase();
+        var store = new ApprovalStore(db);
+
+        // Create an approval, then move the target forward with a newer request,
+        // making the first approval stale.
+        await store.CreateApprovalAsync(new ApprovalRequest
+        {
+            ApprovalId = "approval-old",
+            TargetType = "task",
+            TargetId = "task-1",
+            TargetRevisionFingerprint = "sha-old",
+            RequestedBy = "employee-1",
+        });
+        await Task.Delay(10);
+        await store.CreateApprovalAsync(new ApprovalRequest
+        {
+            ApprovalId = "approval-new",
+            TargetType = "task",
+            TargetId = "task-1",
+            TargetRevisionFingerprint = "sha-new",
+            RequestedBy = "employee-1",
+        });
+
+        // Recording a decision on the stale approval must fail closed.
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            store.RecordDecisionAsync("approval-old", "employee-1",
+                StampOutcome.Approved, "should not succeed"));
+    }
+
+    [Fact]
+    public async Task Record_decision_on_current_approval_succeeds()
+    {
+        using var db = _fixture.CreateDatabase();
+        var store = new ApprovalStore(db);
+
+        await store.CreateApprovalAsync(new ApprovalRequest
+        {
+            ApprovalId = "approval-current",
+            TargetType = "task",
+            TargetId = "task-1",
+            TargetRevisionFingerprint = "sha-current",
+            RequestedBy = "employee-1",
+        });
+
+        // Recording a decision on the current approval should succeed.
+        var decision = await store.RecordDecisionAsync("approval-current", "employee-1",
+            StampOutcome.Approved, "looks good");
+
+        Assert.Equal("approval-current", decision.ApprovalId);
+        Assert.Equal(StampOutcome.Approved, decision.Outcome);
     }
 
     [Fact]

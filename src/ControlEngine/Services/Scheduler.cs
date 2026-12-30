@@ -94,12 +94,15 @@ public sealed class Scheduler
             }
         }
 
-        // Detect conflicting branch ownership (case-insensitive).
+        // Detect conflicting branch ownership (case-insensitive, trimmed).
         if (!string.IsNullOrEmpty(task.Branch))
         {
+            var canonicalBranch = CanonicalizeBranchName(task.Branch);
             foreach (var active in activeBranches)
             {
-                if (string.Equals(active, task.Branch, StringComparison.OrdinalIgnoreCase))
+                if (string.IsNullOrEmpty(active)) continue;
+                if (string.Equals(CanonicalizeBranchName(active), canonicalBranch,
+                    StringComparison.OrdinalIgnoreCase))
                 {
                     return (false,
                         $"Branch '{task.Branch}' is already active; conflicting ownership must be resolved explicitly.");
@@ -278,6 +281,15 @@ ORDER BY reserved_at ASC";
     /// <summary>
     /// Normalizes a DateTimeOffset to UTC before serializing as ISO-8601 text.
     /// </summary>
+    /// <summary>
+    /// Canonicalizes a branch name for comparison: trims whitespace and
+    /// normalizes case. Git branch names are case-sensitive on most systems,
+    /// but comparisons are case-insensitive to match Windows filesystem and
+    /// Git branch semantics.
+    /// </summary>
+    private static string CanonicalizeBranchName(string branch) =>
+        branch.Trim();
+
     private static string ToUtcString(DateTimeOffset dto) =>
         dto.UtcDateTime.ToString("yyyy-MM-ddTHH:mm:ss.fffffffZ");
 }

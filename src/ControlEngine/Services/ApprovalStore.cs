@@ -94,6 +94,13 @@ WHERE excluded.updated_at > target_revisions.updated_at";
     public async Task<Decision> RecordDecisionAsync(string approvalId, string actor,
         StampOutcome outcome, string? comment, CancellationToken ct = default)
     {
+        // Fail closed: a boss cannot stamp a stale or unknown approval.
+        if (await IsStaleAsync(approvalId, ct))
+        {
+            throw new InvalidOperationException(
+                $"Approval {approvalId} is stale or unknown; decision rejected.");
+        }
+
         var id = Guid.NewGuid().ToString("N");
 
         using var tx = _db.Connection.BeginTransaction();
@@ -276,6 +283,14 @@ WHERE target_type = @targetType AND target_id = @targetId";
     public async Task RecordDispatchStatusAsync(string approvalId, string status,
         string? verifiedOutcome, CancellationToken ct = default)
     {
+        // Fail closed: dispatch status cannot be recorded for a stale or
+        // unknown approval.
+        if (await IsStaleAsync(approvalId, ct))
+        {
+            throw new InvalidOperationException(
+                $"Approval {approvalId} is stale or unknown; dispatch status rejected.");
+        }
+
         using var cmd = _db.Connection.CreateCommand();
         cmd.CommandText = @"
 UPDATE decisions

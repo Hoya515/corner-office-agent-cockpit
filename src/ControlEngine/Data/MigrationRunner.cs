@@ -65,14 +65,38 @@ public sealed class MigrationRunner
 
     private async Task EnsureSchemaMigrationsTableAsync(CancellationToken ct)
     {
+        // Use a DDL-compatible shape: `name` is added conditionally below so
+        // historical schemas (created before the `name` column existed) can
+        // still be opened. `CREATE TABLE IF NOT EXISTS` is a no-op when the
+        // table already exists, so legacy tables are preserved.
         using var cmd = _connection.CreateCommand();
         cmd.CommandText = @"
 CREATE TABLE IF NOT EXISTS schema_migrations (
     version INTEGER PRIMARY KEY,
-    name TEXT NOT NULL,
     applied_at TEXT NOT NULL DEFAULT (datetime('now'))
 )";
         await cmd.ExecuteNonQueryAsync(ct);
+
+        // Historical schema_migrations tables lack the `name` column added in
+        // this migration cycle. Add it if missing so INSERTs with `name` work.
+        using var infoCmd = _connection.CreateCommand();
+        infoCmd.CommandText = "PRAGMA table_info(schema_migrations)";
+        using var reader = await infoCmd.ExecuteReaderAsync(ct);
+        var hasName = false;
+        while (await reader.ReadAsync(ct))
+        {
+            if (string.Equals(reader.GetString(1), "name", StringComparison.OrdinalIgnoreCase))
+            {
+                hasName = true;
+                break;
+            }
+        }
+        if (!hasName)
+        {
+            using var alterCmd = _connection.CreateCommand();
+            alterCmd.CommandText = "ALTER TABLE schema_migrations ADD COLUMN name TEXT";
+            await alterCmd.ExecuteNonQueryAsync(ct);
+        }
     }
 
     private async Task ApplyMigrationAsync(IMigration migration,

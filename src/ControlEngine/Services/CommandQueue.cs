@@ -234,6 +234,33 @@ WHERE status = 'queued'
     }
 
     /// <summary>
+    /// Operator reconciliation for an uncertain (non-idempotent, expired
+    /// claim) command. After inspecting external state, the operator may
+    /// re-enqueue (reset to queued) or permanently fail the command.
+    /// Returns true when the command was in uncertain state and the requested
+    /// action was applied.
+    /// </summary>
+    public async Task<bool> ResolveUncertainAsync(string commandId, bool reenqueue,
+        CancellationToken ct = default)
+    {
+        var targetStatus = reenqueue ? "queued" : "failed";
+        using var cmd = _db.Connection.CreateCommand();
+        cmd.CommandText = @"
+UPDATE commands
+SET status = @targetStatus,
+    claim_token = NULL,
+    completed_at = CASE WHEN @targetStatus = 'failed' THEN @now ELSE completed_at END,
+    outcome = CASE WHEN @targetStatus = 'failed' THEN 'operator-rejected' ELSE outcome END
+WHERE command_id = @id
+  AND status = 'uncertain'";
+        cmd.Parameters.AddWithValue("@targetStatus", targetStatus);
+        cmd.Parameters.AddWithValue("@now", ToUtcString(DateTimeOffset.UtcNow));
+        cmd.Parameters.AddWithValue("@id", commandId);
+
+        return (await cmd.ExecuteNonQueryAsync(ct)) > 0;
+    }
+
+    /// <summary>
     /// Single-row state transition gated on command id, claim token, and
     /// expected source status — the claim-token fence. Throws
     /// InvalidOperationException when no row matches (wrong token, wrong

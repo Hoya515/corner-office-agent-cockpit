@@ -15,7 +15,7 @@ jobs:
     runs-on: windows-latest
     defaults:
       run:
-        working-directory: corner-office-agent-cockpit
+        working-directory: .
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4

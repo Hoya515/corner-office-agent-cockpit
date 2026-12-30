@@ -109,6 +109,15 @@ public interface ICommandQueue
     Task<IReadOnlyList<Command>> ReconcileStaleClaimsAsync(CancellationToken ct = default);
 
     /// <summary>
+    /// Operator reconciliation for an uncertain (non-idempotent, expired claim)
+    /// command. After inspecting external state, the operator may re-enqueue
+    /// (reset to queued) or permanently fail the command. Returns true when the
+    /// command was in uncertain state and was re-enqueued.
+    /// </summary>
+    Task<bool> ResolveUncertainAsync(string commandId, bool reenqueue,
+        CancellationToken ct = default);
+
+    /// <summary>
     /// Lists all expired claims (idempotent and non-idempotent) without modifying
     /// them. Non-idempotent entries require operator reconciliation before retry.
     /// </summary>

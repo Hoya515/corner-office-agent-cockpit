@@ -198,4 +198,55 @@ VALUES ('cmd-1', 'task', 'task-1', 'start', '2026-12-31T23:59:59Z', 1);
         }
         return columns;
     }
+
+    [Fact]
+    public async Task Historical_schema_without_name_column_can_reopen()
+    {
+        // Simulate a historical database where Migration 001 was already applied
+        // (all Migration 001 tables exist) but schema_migrations lacks the `name`
+        // column added in this migration cycle.
+        using var v1Cmd = _connection.CreateCommand();
+        v1Cmd.CommandText = new Migration001_InitialSchema().UpSql;
+        await v1Cmd.ExecuteNonQueryAsync();
+
+        // Historical schema_migrations table without the `name` column.
+        using var histCmd = _connection.CreateCommand();
+        histCmd.CommandText = @"
+CREATE TABLE schema_migrations (
+    version INTEGER PRIMARY KEY,
+    applied_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+INSERT INTO schema_migrations (version, applied_at)
+VALUES (1, '2026-01-01T00:00:00Z');";
+        await histCmd.ExecuteNonQueryAsync();
+
+        // The `name` column must be missing before migration.
+        var columns = await GetColumnNamesAsync("schema_migrations");
+        Assert.DoesNotContain("name", columns);
+
+        // MigrationRunner must add the `name` column and apply pending migrations.
+        var migrations = new List<IMigration>
+        {
+            new Migration001_InitialSchema(),
+            new Migration002_Phase1Additions(),
+            new Migration003_TargetRevisions(),
+            new Migration004_WorktreeReservations(),
+            new Migration005_WorktreeReservationFix(),
+        };
+        var runner = new MigrationRunner(_connection, migrations);
+
+        var result = await runner.MigrateAsync();
+
+        // Migration 1 was already applied (version 1 in the historical table).
+        // Migrations 2-5 should be applied.
+        Assert.Equal(4, result.Applied.Count);
+        Assert.Equal(5, result.CurrentVersion);
+
+        // The `name` column must now exist.
+        var columnsAfter = await GetColumnNamesAsync("schema_migrations");
+        Assert.Contains("name", columnsAfter);
+    }
+
+    private static IMigration Migration001_InitialSchema() =>
+        new Migration001_InitialSchema();
 }

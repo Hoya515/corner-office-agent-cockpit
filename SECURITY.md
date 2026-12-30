@@ -66,3 +66,22 @@ until they have been triaged.
   local operator.
 - `start_resume`, `gate`, `cancel`, `message`, and `acknowledge` are not yet
   implemented against provider-native control surfaces; they are reported unsupported.
+- No `IGrantStore` implementation is wired to parse project policy text; the
+  registered `ProjectPolicyGrantStore` fails closed (returns false for all grants)
+  until the policy text format is versioned and parsed. `PermissionPolicy.EvaluateAsync`
+  therefore denies all grant-aware requests.
+
+## Phase 0 evidence status
+
+| Evidence item | Status | Notes |
+|---|---|---|
+| P0-01 Agents Observe pinned | Not started | Adapter reads telemetry only; no integration with live observe.db |
+| P0-02 Windows-first local dev | Not started | Build/test verified on Windows SDK 9.0.321 |
+| P0-03 Claude Code capabilities | Partial | ClaudeCodeAdapter reports capabilities honestly; start/resume unsupported |
+| P0-04 Codex capabilities | Not started | No Codex integration in this tree |
+| P0-05 GitHub workflow | Partial | CI workflow added; PR #4 open for QA/Owner review |
+| P0-06 Threat model and reliability | Partial | SECURITY.md documents trust boundaries and design principles |
+| P0-07 Architecture decision records | Partial | Stack selection documented; no formal ADRs |
+
+Per-install authentication remains unimplemented; the deployment layer must enforce it
+before mutating endpoints are exposed beyond the local operator.
