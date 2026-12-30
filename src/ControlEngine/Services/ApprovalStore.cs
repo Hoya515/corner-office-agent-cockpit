@@ -76,11 +76,37 @@ WHERE target_type = @targetType AND target_id = @targetId";
             seqCmd.Parameters.AddWithValue("@targetId", request.TargetId);
             var nextSequence = Convert.ToInt64(await seqCmd.ExecuteScalarAsync(ct));
 
-            // Update the authoritative target revision only when the new request's
-            // requested_at is strictly newer than the existing revision. Equal
-            // timestamps with conflicting fingerprints are rejected — the first
-            // write wins, preserving authoritative state without relying on
-            // timestamp tie-breaking.
+            // R2-003: Reject ambiguous revision authority. Before upserting,
+            // check whether an existing revision for this target has the same
+            // timestamp but a different fingerprint — that is ambiguous and
+            // must be rejected rather than silently resolved by timestamps.
+            using var conflictCheckCmd = _db.Connection.CreateCommand();
+            conflictCheckCmd.Transaction = tx;
+            conflictCheckCmd.CommandText = @"
+SELECT current_revision_fingerprint
+FROM target_revisions
+WHERE target_type = @targetType
+  AND target_id = @targetId
+  AND updated_at = @requestedAt
+  AND current_revision_fingerprint <> @targetRevisionFingerprint
+LIMIT 1";
+            conflictCheckCmd.Parameters.AddWithValue("@targetType", request.TargetType);
+            conflictCheckCmd.Parameters.AddWithValue("@targetId", request.TargetId);
+            conflictCheckCmd.Parameters.AddWithValue("@requestedAt", ToUtcString(request.RequestedAt));
+            conflictCheckCmd.Parameters.AddWithValue("@targetRevisionFingerprint", request.TargetRevisionFingerprint);
+            var conflictingFingerprint = await conflictCheckCmd.ExecuteScalarAsync(ct);
+            if (conflictingFingerprint is not null && conflictingFingerprint != DBNull.Value)
+            {
+                throw new InvalidOperationException(
+                    $"Ambiguous revision authority for target '{request.TargetType}/{request.TargetId}': " +
+                    $"conflicting fingerprints at identical timestamp '{ToUtcString(request.RequestedAt)}'. " +
+                    "External coordination is required to disambiguate.");
+            }
+
+            // Update the authoritative target revision based on timestamp.
+            // Later timestamp wins; equal timestamps with different fingerprints
+            // are rejected above; equal timestamps with the same fingerprint are
+            // idempotent (no meaningful change).
             using var upsertCmd = _db.Connection.CreateCommand();
             upsertCmd.Transaction = tx;
             upsertCmd.CommandText = @"

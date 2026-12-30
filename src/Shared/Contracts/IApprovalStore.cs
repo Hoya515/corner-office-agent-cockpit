@@ -1,3 +1,4 @@
+using CornerOffice.Cockpit.Shared;
 using CornerOffice.Cockpit.Shared.Models;
 
 namespace CornerOffice.Cockpit.Shared.Contracts;
@@ -67,12 +68,13 @@ public interface ICommandQueue
     /// Mark a claimed command as verified or failed, recording the outcome.
     /// Only the worker that holds the claim may complete it, and only with the
     /// claim token returned by ClaimNextDueAsync for the current claim attempt.
-    /// No success is fabricated: a non-empty caller-reported outcome becomes the
-    /// verified terminal state; an empty outcome is failure. Throws if the
-    /// command is not claimed, the token does not match, or the command is no
-    /// longer claimed.
+    /// R2-004: The result is explicitly typed — callers must report Success or
+    /// Failure rather than relying on string-based outcome inference. The
+    /// outcomeMessage is a human-readable description stored alongside the
+    /// typed result but never used to infer success or failure.
     /// </summary>
-    Task CompleteAsync(string commandId, string claimToken, string? outcome,
+    Task CompleteAsync(string commandId, string claimToken,
+        CommandExecutionResult result, string? outcomeMessage,
         CancellationToken ct = default);
 
     /// <summary>

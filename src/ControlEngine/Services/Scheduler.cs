@@ -40,7 +40,9 @@ public sealed class Scheduler
     /// Canonicalizes a worktree path so different spellings of the same workspace
     /// compare equal: relative paths are resolved against baseRoot (or the current
     /// directory when null), dot segments are collapsed, drive-letter case is
-    /// normalized on Windows, and trailing separators are trimmed.
+    /// normalized on Windows, trailing separators are trimmed, and extended-length
+    /// path notation (\\?\\) and filesystem aliases are resolved to a consistent
+    /// identity (R2-008).
     /// </summary>
     public static string CanonicalizeWorktreePath(string path, string? baseRoot = null)
     {
@@ -48,6 +50,17 @@ public sealed class Scheduler
             throw new ArgumentException("Worktree path must not be empty.", nameof(path));
 
         var normalized = path.Trim();
+
+        // R2-008: Strip the Windows extended-length path prefix "\\?\" so that
+        // "\\?\C:\Foo" and "C:\Foo" resolve to the same identity.
+        if (normalized.StartsWith(@"\\?\", StringComparison.Ordinal))
+            normalized = normalized[4..];
+
+        // R2-008: Strip the UNC extended-length prefix "\\?\UNC\" so that
+        // "\\?\UNC\Server\Share\Foo" and "\\Server\Share\Foo" match.
+        if (normalized.StartsWith(@"\\?\UNC\", StringComparison.Ordinal))
+            normalized = @"\\" + normalized[8..];
+
         if (!Path.IsPathRooted(normalized))
         {
             var root = string.IsNullOrEmpty(baseRoot) ? Environment.CurrentDirectory : baseRoot;
@@ -65,6 +78,19 @@ public sealed class Scheduler
         // Windows: normalize drive-letter case ("c:\Foo" == "C:\Foo").
         if (OperatingSystem.IsWindows() && full.Length >= 2 && full[1] == Path.VolumeSeparatorChar)
             full = char.ToUpperInvariant(full[0]) + full[1..];
+
+        // Windows: normalize UNC share case ("\\server\share" == "\\SERVER\share").
+        if (OperatingSystem.IsWindows() && full.Length > 2 && full.StartsWith(@"\\", StringComparison.Ordinal))
+        {
+            var uncParts = full.AsSpan(2);
+            var firstSeparator = uncParts.IndexOf(Path.DirectorySeparatorChar);
+            if (firstSeparator > 0)
+            {
+                var server = uncParts.Slice(0, firstSeparator).ToString();
+                var rest = uncParts.Slice(firstSeparator).ToString();
+                full = @"\\" + server.ToUpperInvariant() + rest;
+            }
+        }
 
         return full;
     }

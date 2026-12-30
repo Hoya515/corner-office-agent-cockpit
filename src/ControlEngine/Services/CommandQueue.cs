@@ -141,14 +141,16 @@ WHERE claim_token = @token AND status = 'claimed';
     /// Marks a claimed command as verified or failed and records the outcome.
     /// Only the worker holding the current claim may complete it, and only with
     /// the claim token returned by ClaimNextDueAsync for that attempt.
-    /// No success is fabricated: a failure message (empty, null, or containing
-    /// failure indicators) always produces a "failed" terminal state — never
-    /// "verified". Throws if the command is not claimed, the token does not
-    /// match, or the command is no longer claimed (e.g. its lease expired and
-    /// it was reclaimed with a different token).
+    /// R2-004: The result is explicitly typed — callers must report Success or
+    /// Failure. The outcomeMessage is stored alongside the typed result but
+    /// is never used to infer success or failure. Throws if the command is
+    /// not claimed, the token does not match, or the command is no longer
+    /// claimed (e.g. its lease expired and it was reclaimed with a different
+    /// token).
     /// </summary>
     public async Task CompleteAsync(string commandId, string claimToken,
-        string? outcome, CancellationToken ct = default)
+        CommandExecutionResult result, string? outcomeMessage,
+        CancellationToken ct = default)
     {
         using var cmd = _db.Connection.CreateCommand();
         cmd.CommandText = @"
@@ -160,14 +162,11 @@ WHERE command_id = @id
   AND claim_token = @token
   AND status = 'claimed';
 ";
-        // R2-004: Eliminate string-based command success inference. A failure
-        // message must never produce a verified outcome. Empty/null outcomes
-        // are failures; outcomes containing failure indicators are failures;
-        // only outcomes that do not indicate failure are treated as verified.
-        var status = IsFailureOutcome(outcome) ? "failed" : "verified";
+        // R2-004: The result is explicitly typed — never inferred from message text.
+        var status = result == CommandExecutionResult.Success ? "verified" : "failed";
         cmd.Parameters.AddWithValue("@status", status);
         cmd.Parameters.AddWithValue("@now", ToUtcString(DateTimeOffset.UtcNow));
-        cmd.Parameters.AddWithValue("@outcome", (object?)outcome ?? DBNull.Value);
+        cmd.Parameters.AddWithValue("@outcome", (object?)outcomeMessage ?? DBNull.Value);
         cmd.Parameters.AddWithValue("@id", commandId);
         cmd.Parameters.AddWithValue("@token", claimToken);
 
@@ -180,33 +179,6 @@ WHERE command_id = @id
             throw new InvalidOperationException(
                 $"Command {commandId} is not claimed with the provided token or is no longer in claimed state.");
         }
-    }
-
-    /// <summary>
-    /// Returns true when the caller-reported outcome indicates failure.
-    /// Empty or null outcomes are failures. Outcomes containing failure
-    /// indicators (fail, error, denied, rejected, etc.) are failures.
-    /// Only outcomes without failure indicators are treated as verified.
-    /// </summary>
-    private static bool IsFailureOutcome(string? outcome)
-    {
-        if (string.IsNullOrWhiteSpace(outcome))
-            return true;
-
-        var lower = outcome.Trim().ToLowerInvariant();
-        return lower.Contains("fail")
-            || lower.Contains("error")
-            || lower.Contains("denied")
-            || lower.Contains("rejected")
-            || lower.Contains("invalid")
-            || lower.Contains("unauthorized")
-            || lower.Contains("forbidden")
-            || lower.Contains("timeout")
-            || lower.Contains("connection")
-            || lower.Contains("refused")
-            || lower.Contains("unavailable")
-            || lower.Contains("exception")
-            || lower.Contains("fault");
     }
 
     /// <summary>

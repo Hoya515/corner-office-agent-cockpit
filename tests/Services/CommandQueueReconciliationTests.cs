@@ -1,5 +1,6 @@
 using CornerOffice.Cockpit.Engine.Data;
 using CornerOffice.Cockpit.Engine.Services;
+using CornerOffice.Cockpit.Shared;
 using CornerOffice.Cockpit.Shared.Models;
 using Xunit;
 
@@ -113,7 +114,7 @@ public class CommandQueueReconciliationTests : IClassFixture<DatabaseTestFixture
 
         // The original (stale) worker's complete should throw — it no longer holds the claim.
         var ex = await Assert.ThrowsAsync<InvalidOperationException>(() =>
-            queue.CompleteAsync("cmd-stale", "stale-token", "success"));
+            queue.CompleteAsync("cmd-stale", "stale-token", CommandExecutionResult.Success, "success"));
         Assert.Contains("not claimed with the provided token", ex.Message);
     }
 
@@ -151,11 +152,11 @@ public class CommandQueueReconciliationTests : IClassFixture<DatabaseTestFixture
         // Worker 1's stale completion attempt is rejected — its old token no longer matches.
         var token1 = claimedByWorker1.ClaimToken!;
         await Assert.ThrowsAsync<InvalidOperationException>(() =>
-            queue.CompleteAsync("cmd-slow", token1, "success"));
+            queue.CompleteAsync("cmd-slow", token1, CommandExecutionResult.Success, "success"));
 
         // Worker 2 can complete successfully with its own token.
         var token2 = claimedByWorker2.ClaimToken!;
-        await queue.CompleteAsync("cmd-slow", token2, "success");
+        await queue.CompleteAsync("cmd-slow", token2, CommandExecutionResult.Success, "success");
     }
 
     [Fact]
@@ -218,11 +219,11 @@ public class CommandQueueReconciliationTests : IClassFixture<DatabaseTestFixture
 
         // The old attempt's token T1 no longer matches — stale completion throws.
         var ex = await Assert.ThrowsAsync<InvalidOperationException>(() =>
-            queue.CompleteAsync("cmd-fence", token1, "success"));
+            queue.CompleteAsync("cmd-fence", token1, CommandExecutionResult.Success, "success"));
         Assert.Contains("not claimed with the provided token", ex.Message);
 
         // The new token T2 completes successfully.
-        await queue.CompleteAsync("cmd-fence", token2, "success");
+        await queue.CompleteAsync("cmd-fence", token2, CommandExecutionResult.Success, "success");
     }
 
     [Fact]
@@ -260,11 +261,11 @@ public class CommandQueueReconciliationTests : IClassFixture<DatabaseTestFixture
 
         // Worker-1's old token T1 cannot complete worker-2's claim.
         var ex = await Assert.ThrowsAsync<InvalidOperationException>(() =>
-            queue.CompleteAsync("cmd-fence-2", token1, "success"));
+            queue.CompleteAsync("cmd-fence-2", token1, CommandExecutionResult.Success, "success"));
         Assert.Contains("not claimed with the provided token", ex.Message);
 
         // Worker-2's token T2 completes successfully.
-        await queue.CompleteAsync("cmd-fence-2", token2, "success");
+        await queue.CompleteAsync("cmd-fence-2", token2, CommandExecutionResult.Success, "success");
     }
 
     [Fact]
@@ -301,8 +302,8 @@ public class CommandQueueReconciliationTests : IClassFixture<DatabaseTestFixture
 
         // Old token invalid, new token valid.
         await Assert.ThrowsAsync<InvalidOperationException>(() =>
-            queue.CompleteAsync("cmd-token", token1, "success"));
-        await queue.CompleteAsync("cmd-token", token2, "success");
+            queue.CompleteAsync("cmd-token", token1, CommandExecutionResult.Success, "success"));
+        await queue.CompleteAsync("cmd-token", token2, CommandExecutionResult.Success, "success");
     }
 
     [Fact]

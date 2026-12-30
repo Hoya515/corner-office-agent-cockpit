@@ -30,7 +30,15 @@ public sealed class ObserveAdapter : IProviderAdapter
     }
 
     public ProviderCapability Capabilities =>
-        IsConfigured ? ProviderCapability.Observe : ProviderCapability.None;
+        IsConfigured && IsReadEventsImplemented ? ProviderCapability.Observe : ProviderCapability.None;
+
+    /// <summary>
+    /// read_events is not yet implemented against a real observe.db or API.
+    /// Until it is, the adapter cannot actually observe telemetry, so Capabilities
+    /// stays None even when configured. This keeps capability flags, operation
+    /// availability, health, and event-reading results consistent (R2-006).
+    /// </summary>
+    private static bool IsReadEventsImplemented => false;
 
     public bool Healthy => _healthy;
     public string? HealthNote => _healthNote;

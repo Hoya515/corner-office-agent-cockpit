@@ -17,12 +17,15 @@ public class ObserveAdapterTests
         Assert.False(adapter.Healthy);
     }
 
+    // R2-006: Configured but read_events not implemented → Capabilities=None.
+    // Capability flags, operation availability, health, and event-reading are
+    // consistent: the adapter cannot actually observe telemetry yet.
     [Fact]
-    public void Configured_adapter_advertises_observe_only()
+    public void Configured_adapter_advertises_no_capabilities_when_read_events_not_implemented()
     {
         var adapter = new ObserveAdapter(observeDbPath: "/tmp/observe.db");
 
-        Assert.Equal(ProviderCapability.Observe, adapter.Capabilities);
+        Assert.Equal(ProviderCapability.None, adapter.Capabilities);
     }
 
     [Fact]
@@ -55,6 +58,9 @@ public class ObserveAdapterTests
         Assert.Contains("not configured", health.Note);
     }
 
+    // R2-006: Configured but read_events not implemented → Capabilities=None,
+    // Health=false. Capability flags, operation availability, health, and
+    // event-reading results are consistent.
     [Fact]
     public async Task Probe_health_with_nonexistent_db_reports_unhealthy()
     {
@@ -62,10 +68,8 @@ public class ObserveAdapterTests
 
         var health = await adapter.ProbeHealthAsync();
 
-        // The adapter is configured (has a db path), so it advertises Observe
-        // capability; health is false because the file doesn't exist. Capabilities
-        // and health are separate concerns.
-        Assert.Equal(ProviderCapability.Observe, health.Capabilities);
+        // Configured but read_events not implemented → Capabilities=None.
+        Assert.Equal(ProviderCapability.None, health.Capabilities);
         Assert.False(health.Healthy);
         Assert.Contains("Observe database not found", health.Note);
     }

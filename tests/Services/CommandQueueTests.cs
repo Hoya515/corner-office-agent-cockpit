@@ -1,5 +1,6 @@
 using CornerOffice.Cockpit.Engine.Data;
 using CornerOffice.Cockpit.Engine.Services;
+using CornerOffice.Cockpit.Shared;
 using CornerOffice.Cockpit.Shared.Models;
 using Xunit;
 
@@ -114,7 +115,7 @@ public class CommandQueueTests : IClassFixture<DatabaseTestFixture>
         Assert.NotNull(command);
         Assert.NotNull(command.ClaimToken);
 
-        await queue.CompleteAsync("cmd-1", command.ClaimToken, "success");
+        await queue.CompleteAsync("cmd-1", command.ClaimToken, CommandExecutionResult.Success, "success");
 
         var remaining = await queue.ClaimNextDueAsync("worker-1");
         Assert.Null(remaining);
@@ -139,7 +140,7 @@ public class CommandQueueTests : IClassFixture<DatabaseTestFixture>
         Assert.NotNull(command);
         Assert.NotNull(command.ClaimToken);
 
-        await queue.CompleteAsync("cmd-1", command.ClaimToken, "success");
+        await queue.CompleteAsync("cmd-1", command.ClaimToken, CommandExecutionResult.Success, "success");
 
         var remaining = await queue.ClaimNextDueAsync("worker-1");
         Assert.Null(remaining);
@@ -164,7 +165,7 @@ public class CommandQueueTests : IClassFixture<DatabaseTestFixture>
         Assert.NotNull(command);
 
         var ex = await Assert.ThrowsAsync<InvalidOperationException>(() =>
-            queue.CompleteAsync("cmd-1", "wrong-token", "success"));
+            queue.CompleteAsync("cmd-1", "wrong-token", CommandExecutionResult.Success, "success"));
         Assert.Contains("not claimed with the provided token", ex.Message);
     }
 
@@ -285,7 +286,7 @@ public class CommandQueueTests : IClassFixture<DatabaseTestFixture>
 
         var command = await queue.ClaimNextDueAsync("worker-1");
         Assert.NotNull(command);
-        await queue.CompleteAsync("cmd-1", command!.ClaimToken!, "success");
+        await queue.CompleteAsync("cmd-1", command!.ClaimToken!, CommandExecutionResult.Success, "success");
 
         Assert.Equal(CommandStatus.Verified, await StatusOf(db, "cmd-1"));
         // A verified command is no longer offered for claiming.
@@ -309,7 +310,7 @@ public class CommandQueueTests : IClassFixture<DatabaseTestFixture>
 
         var command = await queue.ClaimNextDueAsync("worker-1");
         Assert.NotNull(command);
-        await queue.CompleteAsync("cmd-1", command!.ClaimToken!, null);
+        await queue.CompleteAsync("cmd-1", command!.ClaimToken!, CommandExecutionResult.Failure, null);
 
         Assert.Equal(CommandStatus.Failed, await StatusOf(db, "cmd-1"));
     }
@@ -453,7 +454,7 @@ public class CommandQueueTests : IClassFixture<DatabaseTestFixture>
         Assert.NotNull(command);
 
         // A failure message (with failure indicator) must never produce verified.
-        await queue.CompleteAsync("cmd-1", command!.ClaimToken!, "connection refused");
+        await queue.CompleteAsync("cmd-1", command!.ClaimToken!, CommandExecutionResult.Failure, "connection refused");
 
         Assert.Equal(CommandStatus.Failed, await StatusOf(db, "cmd-1"));
         Assert.Null(await queue.ClaimNextDueAsync("worker-1"));
@@ -477,7 +478,7 @@ public class CommandQueueTests : IClassFixture<DatabaseTestFixture>
         var command = await queue.ClaimNextDueAsync("worker-1");
         Assert.NotNull(command);
 
-        await queue.CompleteAsync("cmd-1", command!.ClaimToken!, "operation failed");
+        await queue.CompleteAsync("cmd-1", command!.ClaimToken!, CommandExecutionResult.Failure, "operation failed");
 
         Assert.Equal(CommandStatus.Failed, await StatusOf(db, "cmd-1"));
     }
@@ -500,7 +501,7 @@ public class CommandQueueTests : IClassFixture<DatabaseTestFixture>
         var command = await queue.ClaimNextDueAsync("worker-1");
         Assert.NotNull(command);
 
-        await queue.CompleteAsync("cmd-1", command!.ClaimToken!, "success");
+        await queue.CompleteAsync("cmd-1", command!.ClaimToken!, CommandExecutionResult.Success, "success");
 
         Assert.Equal(CommandStatus.Verified, await StatusOf(db, "cmd-1"));
     }

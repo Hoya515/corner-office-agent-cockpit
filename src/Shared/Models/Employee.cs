@@ -170,6 +170,17 @@ public enum CommandStatus
 }
 
 /// <summary>
+/// Explicitly typed command execution result. Replaces string-based outcome
+/// inference — callers must explicitly report success or failure rather than
+/// relying on message text parsing (R2-004).
+/// </summary>
+public enum CommandExecutionResult
+{
+    Success,  // caller explicitly reports the external effect succeeded
+    Failure   // caller explicitly reports the external effect failed
+}
+
+/// <summary>
 /// A durable command: unique id, expiration, preconditions. Retry only safely idempotent
 /// operations; reconcile uncertain outcomes before reissuing.
 /// </summary>

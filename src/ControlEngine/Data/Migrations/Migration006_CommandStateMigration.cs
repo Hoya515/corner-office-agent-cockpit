@@ -3,18 +3,17 @@ namespace CornerOffice.Cockpit.Engine.Data.Migrations;
 using CornerOffice.Cockpit.Engine.Data;
 
 /// <summary>
-/// Migration 6: Command state column migration and legacy status normalization.
+/// Migration 6: Command state column migration and legacy status preservation.
 ///
 /// Adds missing command state columns to historical schemas that predate
 /// P0-QA-005 (typed command completion states). Columns are added
 /// idempotently — ALTER TABLE ADD COLUMN is skipped if the column already
 /// exists (handled by MigrationRunner's duplicate-column tolerance).
 ///
-/// Also migrates legacy command status values:
-///   * 'pending'  -> 'queued'   (new initial state)
-///   * 'completed' -> 'verified' or 'failed' based on the outcome column
-///     (legacy 'completed' without a clear outcome is treated as 'failed' to
-///     avoid fabricating success — R2-004).
+/// R2-002: Never promote historical command outcomes to verified based on
+/// message text. Legacy 'completed' status is preserved as 'uncertain' so
+/// that operator reconciliation can determine the actual external effect.
+/// String-based outcome inference is never used to fabricate success.
 ///
 /// Pending operations are preserved: no command rows are deleted or lost.
 /// </summary>
@@ -36,13 +35,11 @@ ALTER TABLE commands ADD COLUMN outcome TEXT;
 -- 'pending' (pre-P0-QA-005) becomes 'queued'.
 UPDATE commands SET status = 'queued' WHERE status = 'pending';
 
--- Legacy 'completed' status: do not fabricate success. If the outcome column
--- indicates success, mark as 'verified'; otherwise mark as 'failed'.
-UPDATE commands SET status = 'verified', completed_at = COALESCE(completed_at, datetime('now'))
-WHERE status = 'completed' AND (outcome IS NOT NULL AND outcome != '' AND outcome NOT LIKE '%fail%' AND outcome NOT LIKE '%error%');
-
-UPDATE commands SET status = 'failed', completed_at = COALESCE(completed_at, datetime('now'))
-WHERE status = 'completed' AND (outcome IS NULL OR outcome = '' OR outcome LIKE '%fail%' OR outcome LIKE '%error%');
+-- R2-002: Legacy 'completed' status is preserved as 'uncertain' — never
+-- promoted to 'verified' based on message text. Operator reconciliation
+-- must determine whether the external effect was actually applied.
+UPDATE commands SET status = 'uncertain', completed_at = COALESCE(completed_at, datetime('now'))
+WHERE status = 'completed';
 
 -- Ensure all remaining null/empty statuses default to 'queued' (fail closed).
 UPDATE commands SET status = 'queued' WHERE status IS NULL OR status = '';
