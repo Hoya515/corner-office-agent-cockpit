@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main, fix/phase-0-stabilization]
+    branches: [main, fix/phase-0-stabilization, fix/rune-stabilization-takeover]
   pull_request:
     branches: [main, fix/phase-0-stabilization]
 
