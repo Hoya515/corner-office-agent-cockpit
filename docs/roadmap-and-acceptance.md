@@ -39,6 +39,10 @@ A small synthetic or approved project task can be assigned to Claude; isolated i
 
 After each phase: record the tested commit and environment, clean build/test commands with results, focused integration probes, known gaps, independent QA disposition and explicit Owner approval. CI should execute deterministic unit, SQLite integration and fixture-based adapter tests without live secrets; on-machine provider smoke tests are separate and authorized. Add security and regression tests at the same time as implementation, not only in Phase 8.
 
+## FCC profile integration track (planned)
+
+The [FCC development routing and independent QA profile](fcc-development-routing.md) adds FCC-01 through FCC-10 acceptance criteria across the existing phases. Treat gateway configuration and fallback attribution as a capability extension: if not validated at Phase 0 exit, explicitly exclude it from enabled capabilities and validate before FCC-specific dispatch. This does not replace Phase 0 stabilization or the Owner's existing phase gates. Phase 1 defines provenance contracts; Phase 2 exposes requested/actual route and freshness; Phase 3 bounds dispatch and worktree concurrency; Phase 4 preserves native permission denials; Phase 5 retains exact-head independent QA; Phases 6–8 cover escalation, attribution/usage and restart. No new live integration is claimed by the plan.
+
 ## Workflow and state contracts
 
 - Task: backlog -> ready -> assigned -> in progress -> review -> revision needed / owner decision -> done or cancelled; blocked is tracked with reason. Done means outcome verified, not merely a stamp. A fresh assignment/run has a new ID.

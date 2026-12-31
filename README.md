@@ -20,6 +20,10 @@ GitHub — The Office
   └─ Issues, branches, PRs, review comments, commits
 ```
 
+### FCC development profile
+
+The proposed [FCC development routing and independent QA profile](docs/fcc-development-routing.md) assigns Inkling 2 Small to lead development and Nemotron Super to bounded parallel work through Claude Code, with a shared fallback chain and explicit route attribution. Rune remains independent in ChatGPT; OpenAI models are not routed through FCC. The profile is subject to the existing Owner scope, permission and exact-head QA gates, and does not imply a working control integration.
+
 ### How work flows through the office
 
 1. **Issue opened** — A job ticket (bug, feature, or task) lands on your desk.

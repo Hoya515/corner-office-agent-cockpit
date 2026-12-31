@@ -14,6 +14,8 @@ Rune's GitHub App (`rune-qa-hoya515[bot]`) has successfully authenticated to cre
 
 All contributors follow the same repository process. A planning contribution authored by QA must be independently reviewed by someone other than its author; ChatGPT must not sign off on its own planning or implementation changes. The Owner decides how to obtain independent review when roles share an account or when an automated reviewer cannot submit distinct GitHub approval.
 
+The [FCC profile](docs/fcc-development-routing.md) proposes Inkling for lead development and Nemotron Super for bounded independent worktrees. Record requested and verified actual routes (or unknown), checkpoint and isolate parallel work, and preserve native permissions. A fallback is not an independent reviewer. Rune remains a separate ChatGPT QA/planning contributor, not an FCC model; Rune-authored contributions require another independent reviewer and Owner approval.
+
 ## Work protocol
 
 1. Open an issue describing goal, scope, acceptance criteria, dependencies, risk, priority, and any Owner decision required.
