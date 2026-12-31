@@ -15,7 +15,7 @@ boss stamp decisions before dispatch.
 | Office SQLite database | Local, single writer; separate from the Agents Observe `observe.db` |
 | Event store | Events are untrusted telemetry; never treated as executable control instructions |
 | Provider adapters | Honest capability reporting; unsupported operations disabled with an explanation |
-| Control API | Localhost-only, CSRF-protected, per-install authorization placeholder |
+| Control API | Localhost-only, CSRF-protected, local operator bearer authorization (launch secret) |
 | Cross-session identity | Session → employee → project relationships enforced fail-closed |
 
 ## Design principles
@@ -45,9 +45,7 @@ boss stamp decisions before dispatch.
   through `IGrantStore` (synchronously denies when a grant store is configured),
   restricts Specialist to recognized domain actions, and fails closed on missing
   grants/principal/store.
-- **ApprovalStore** upserts `target_revisions` with strict greater-than on
-  `updated_at` to prevent backdated authority restoration; `IsStaleAsync` fails closed
-  on unknown or ambiguous targets.
+- **ApprovalStore** tracks server-assigned revision sequences; conflicting fingerprints invalidate authority. IsStaleAsync fails closed on unknown or ambiguous targets. Trusted reconciliation is not yet implemented.
 - **CommandQueue** completes only with a matching claim token; `ReconcileStaleClaimsAsync`
   resets only idempotent claims and transitions non-idempotent ones to `uncertain`.
 - **Scheduler** canonicalizes worktree paths before comparison and reserves them
@@ -61,9 +59,7 @@ until they have been triaged.
 
 ## Limitations
 
-- Per-install authorization for control endpoints is a documented placeholder; the
-  deployment layer must enforce it before mutating endpoints are exposed beyond the
-  local operator.
+- Local operator bearer authorization requires a launch secret. Persistent per-install provisioning and distinct user identities remain unimplemented; do not expose beyond loopback.
 - `start_resume`, `gate`, `cancel`, `message`, and `acknowledge` are not yet
   implemented against provider-native control surfaces; they are reported unsupported.
 - No `IGrantStore` implementation is wired to parse project policy text; the
@@ -76,12 +72,11 @@ until they have been triaged.
 | Evidence item | Status | Notes |
 |---|---|---|
 | P0-01 Agents Observe pinned | Not started | Adapter reads telemetry only; no integration with live observe.db |
-| P0-02 Windows-first local dev | Not started | Build/test verified on Windows SDK 9.0.321 |
+| P0-02 Windows-first local dev | Partial | Build/test and isolated authenticated API smoke verified on Windows SDK 9.0.321; packaging and live telemetry unverified |
 | P0-03 Claude Code capabilities | Partial | ClaudeCodeAdapter reports capabilities honestly; start/resume unsupported |
 | P0-04 Codex capabilities | Not started | No Codex integration in this tree |
 | P0-05 GitHub workflow | Partial | CI workflow added; PR #4 open for QA/Owner review |
 | P0-06 Threat model and reliability | Partial | SECURITY.md documents trust boundaries and design principles |
 | P0-07 Architecture decision records | Partial | Stack selection documented; no formal ADRs |
 
-Per-install authentication remains unimplemented; the deployment layer must enforce it
-before mutating endpoints are exposed beyond the local operator.
+See [local engine validation](docs/local-engine-validation.md) for the startup contract, verified local smoke evidence, and remaining capability exclusions.

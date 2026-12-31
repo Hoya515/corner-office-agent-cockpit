@@ -11,16 +11,10 @@ using Microsoft.Data.Sqlite;
 /// Decisions are recorded separately from dispatch, acknowledgement, and verified outcome.
 /// Disconnected, expired, ambiguous, or stale high-risk approvals fail closed.
 ///
-/// P0-QA-003 remediation:
-///   * Maintains an authoritative target_revisions table that stores the current
-///     revision fingerprint for each target (target_type + target_id).
-///   * CreateApprovalAsync updates target_revisions only when the new request's
-///     requested_at is newer than the existing revision, preventing backdated
-///     requests from restoring outdated approval authority.
-///   * IsStaleAsync compares the approval's fingerprint against the authoritative
-///     current revision, removing alphabetical approval ID ordering as a means
-///     of establishing revision authority.
-///   * Ambiguous (empty) revision fingerprints are rejected.
+/// Approval requests are recorded independently of revision evidence. A server
+/// sequence provides write ordering, but conflicting fingerprints invalidate
+/// authority until a trusted reconciliation mechanism is available.
+///
 /// </summary>
 public sealed class ApprovalStore : IApprovalStore
 {
@@ -63,9 +57,9 @@ VALUES (@id, @targetType, @targetId, @targetRevisionFingerprint,
             cmd.Parameters.AddWithValue("@requestedAt", ToUtcString(request.RequestedAt));
             await cmd.ExecuteNonQueryAsync(ct);
 
-            // Determine the next revision_sequence for this target (independent
-            // of timestamps — establishes authoritative revision state without
-            // relying on requested_at ordering).
+            // Determine the next revision_sequence for this target (server-assigned
+            // write order — establishes authoritative revision state independently
+            // of caller-provided timestamps which can be forged or backdated).
             using var seqCmd = _db.Connection.CreateCommand();
             seqCmd.Transaction = tx;
             seqCmd.CommandText = @"
@@ -76,52 +70,63 @@ WHERE target_type = @targetType AND target_id = @targetId";
             seqCmd.Parameters.AddWithValue("@targetId", request.TargetId);
             var nextSequence = Convert.ToInt64(await seqCmd.ExecuteScalarAsync(ct));
 
-            // R2-003: Reject ambiguous revision authority. Before upserting,
-            // check whether an existing revision for this target has the same
-            // timestamp but a different fingerprint — that is ambiguous and
-            // must be rejected rather than silently resolved by timestamps.
-            using var conflictCheckCmd = _db.Connection.CreateCommand();
-            conflictCheckCmd.Transaction = tx;
-            conflictCheckCmd.CommandText = @"
-SELECT current_revision_fingerprint
+            // R2-003: Read existing revision for this target. Authority is based
+            // on revision_sequence (server-assigned write order), not caller
+            // timestamps. Conflicting revision evidence (different
+            // fingerprint) invalidates authority until reconciled.
+            string? existingFingerprint = null;
+            string? existingAuthorityState = null;
+            using var existingCmd = _db.Connection.CreateCommand();
+            existingCmd.Transaction = tx;
+            existingCmd.CommandText = @"
+SELECT current_revision_fingerprint, authority_state
 FROM target_revisions
-WHERE target_type = @targetType
-  AND target_id = @targetId
-  AND updated_at = @requestedAt
-  AND current_revision_fingerprint <> @targetRevisionFingerprint
-LIMIT 1";
-            conflictCheckCmd.Parameters.AddWithValue("@targetType", request.TargetType);
-            conflictCheckCmd.Parameters.AddWithValue("@targetId", request.TargetId);
-            conflictCheckCmd.Parameters.AddWithValue("@requestedAt", ToUtcString(request.RequestedAt));
-            conflictCheckCmd.Parameters.AddWithValue("@targetRevisionFingerprint", request.TargetRevisionFingerprint);
-            var conflictingFingerprint = await conflictCheckCmd.ExecuteScalarAsync(ct);
-            if (conflictingFingerprint is not null && conflictingFingerprint != DBNull.Value)
+WHERE target_type = @targetType AND target_id = @targetId";
+            existingCmd.Parameters.AddWithValue("@targetType", request.TargetType);
+            existingCmd.Parameters.AddWithValue("@targetId", request.TargetId);
+            using var existingReader = await existingCmd.ExecuteReaderAsync(ct);
+            if (await existingReader.ReadAsync(ct))
             {
-                throw new InvalidOperationException(
-                    $"Ambiguous revision authority for target '{request.TargetType}/{request.TargetId}': " +
-                    $"conflicting fingerprints at identical timestamp '{ToUtcString(request.RequestedAt)}'. " +
-                    "External coordination is required to disambiguate.");
+                existingFingerprint = existingReader.GetString(0);
+                
+                existingAuthorityState = existingReader.IsDBNull(1)
+                    ? "confirmed"
+                    : existingReader.GetString(1);
             }
 
-            // Update the authoritative target revision based on timestamp.
-            // Later timestamp wins; equal timestamps with different fingerprints
-            // are rejected above; equal timestamps with the same fingerprint are
-            // idempotent (no meaningful change).
+            // An approval request is not a trusted observation of a target revision.
+            // Any conflicting fingerprint invalidates authority until a trusted
+            // reconciliation mechanism is implemented; caller timestamps cannot decide it.
+            var requestedAtUtc = ToUtcString(request.RequestedAt);
+            var hasConflict = existingFingerprint is not null &&
+                !string.Equals(existingFingerprint, request.TargetRevisionFingerprint,
+                    StringComparison.Ordinal);
+            var authorityState = existingAuthorityState == "uncertain" || hasConflict
+                ? "uncertain"
+                : "confirmed";
+            await existingReader.DisposeAsync();
+
+            // Update the authoritative target revision based on revision_sequence
+            // (server-assigned write order), not caller-provided timestamps.
+            // Later sequence wins; conflicting fingerprints set authority to
+            // 'uncertain' until reconciled.
             using var upsertCmd = _db.Connection.CreateCommand();
             upsertCmd.Transaction = tx;
             upsertCmd.CommandText = @"
-INSERT INTO target_revisions (target_type, target_id, current_revision_fingerprint, updated_at, revision_sequence)
-VALUES (@targetType, @targetId, @targetRevisionFingerprint, @requestedAt, @revisionSequence)
+INSERT INTO target_revisions (target_type, target_id, current_revision_fingerprint, updated_at, revision_sequence, authority_state)
+VALUES (@targetType, @targetId, @targetRevisionFingerprint, @requestedAt, @revisionSequence, @authorityState)
 ON CONFLICT(target_type, target_id) DO UPDATE SET
     current_revision_fingerprint = @targetRevisionFingerprint,
     updated_at = @requestedAt,
-    revision_sequence = @revisionSequence
-WHERE excluded.updated_at > target_revisions.updated_at";
+    revision_sequence = @revisionSequence,
+    authority_state = @authorityState
+WHERE excluded.revision_sequence > target_revisions.revision_sequence";
             upsertCmd.Parameters.AddWithValue("@targetType", request.TargetType);
             upsertCmd.Parameters.AddWithValue("@targetId", request.TargetId);
             upsertCmd.Parameters.AddWithValue("@targetRevisionFingerprint", request.TargetRevisionFingerprint);
             upsertCmd.Parameters.AddWithValue("@requestedAt", ToUtcString(request.RequestedAt));
             upsertCmd.Parameters.AddWithValue("@revisionSequence", nextSequence);
+            upsertCmd.Parameters.AddWithValue("@authorityState", authorityState);
             await upsertCmd.ExecuteNonQueryAsync(ct);
 
             tx.Commit();
@@ -298,22 +303,34 @@ WHERE 1=1";
         if (string.IsNullOrWhiteSpace(approval.TargetRevisionFingerprint))
             return true;
 
-        // Get the authoritative current revision fingerprint for this target.
-        // This replaces the previous approach of using alphabetical approval ID
-        // ordering, which was unreliable.
+        // Get the authoritative current revision fingerprint and authority state
+        // for this target. Authority is based on revision_sequence (write order),
+        // not caller-provided timestamps.
         using var cmd = _db.Connection.CreateCommand();
         cmd.CommandText = @"
-SELECT current_revision_fingerprint
+SELECT current_revision_fingerprint, authority_state
 FROM target_revisions
-WHERE target_type = @targetType AND target_id = @targetId";
+WHERE target_type = @targetType AND target_id = @targetId
+ORDER BY revision_sequence DESC
+LIMIT 1";
         cmd.Parameters.AddWithValue("@targetType", approval.TargetType);
         cmd.Parameters.AddWithValue("@targetId", approval.TargetId);
 
-        var currentFingerprint = (string?)await cmd.ExecuteScalarAsync(ct);
-        if (currentFingerprint is null)
+        using var reader = await cmd.ExecuteReaderAsync(ct);
+        if (!await reader.ReadAsync(ct))
         {
             // No authoritative revision recorded for this target. The approval
             // cannot be confirmed as current; fail closed.
+            return true;
+        }
+
+        var currentFingerprint = reader.GetString(0);
+        var authorityState = reader.IsDBNull(1) ? "uncertain" : reader.GetString(1);
+
+        // R2-003: Conflicting revision evidence invalidates authority until
+        // reconciled. Fail closed — no approval acts on an uncertain target.
+        if (!string.Equals(authorityState, "confirmed", StringComparison.Ordinal))
+        {
             return true;
         }
 

@@ -41,8 +41,13 @@ public sealed class Scheduler
     /// compare equal: relative paths are resolved against baseRoot (or the current
     /// directory when null), dot segments are collapsed, drive-letter case is
     /// normalized on Windows, trailing separators are trimmed, and extended-length
-    /// path notation (\\?\\) and filesystem aliases are resolved to a consistent
-    /// identity (R2-008).
+    /// path notation (\\?\\) is resolved to a consistent identity (R2-008).
+    ///
+    /// Extended-length and device-namespace prefixes are stripped before
+    /// normalization so that different spellings of the same workspace resolve
+    /// identically. Paths that cannot be resolved to a safe, normal filesystem
+    /// identity (device names, volume GUID paths without a drive letter,
+    /// unresolved aliases) are rejected rather than masked.
     /// </summary>
     public static string CanonicalizeWorktreePath(string path, string? baseRoot = null)
     {
@@ -51,15 +56,21 @@ public sealed class Scheduler
 
         var normalized = path.Trim();
 
-        // R2-008: Strip the Windows extended-length path prefix "\\?\" so that
-        // "\\?\C:\Foo" and "C:\Foo" resolve to the same identity.
-        if (normalized.StartsWith(@"\\?\", StringComparison.Ordinal))
+        // R2-008: Reject the local device namespace prefix "\\.\" — these are not
+        // normal filesystem paths and cannot be safely canonicalized.
+        if (normalized.StartsWith(@"\\.\", StringComparison.Ordinal))
+            throw new ArgumentException(
+                $"Worktree path uses the device namespace prefix '\\.\\', which is not a normal filesystem path: {path}",
+                nameof(path));
+
+        // Normalize extended UNC before the general extended-length prefix.
+        if (normalized.StartsWith(@"\\?\UNC\", StringComparison.OrdinalIgnoreCase))
+            normalized = @"\\" + normalized[8..];
+        else if (normalized.StartsWith(@"\\?\", StringComparison.Ordinal))
             normalized = normalized[4..];
 
-        // R2-008: Strip the UNC extended-length prefix "\\?\UNC\" so that
-        // "\\?\UNC\Server\Share\Foo" and "\\Server\Share\Foo" match.
-        if (normalized.StartsWith(@"\\?\UNC\", StringComparison.Ordinal))
-            normalized = @"\\" + normalized[8..];
+        if (normalized.StartsWith("Volume{", StringComparison.OrdinalIgnoreCase))
+            throw new ArgumentException("Unresolved volume GUID worktree paths are unsupported.", nameof(path));
 
         if (!Path.IsPathRooted(normalized))
         {
@@ -68,7 +79,19 @@ public sealed class Scheduler
         }
 
         // GetFullPath collapses "." and ".." segments and normalizes separators.
-        var full = Path.GetFullPath(normalized);
+        string full = string.Empty;
+        try
+        {
+            full = Path.GetFullPath(normalized);
+        }
+        catch (Exception ex)
+        {
+            // R2-008: Reject paths that cannot be resolved — do not mask with a
+            // sentinel. Invalid characters, malformed paths, or unresolvable
+            // aliases propagate so the caller must address them explicitly.
+            throw new ArgumentException(
+                $"Worktree path cannot be resolved: {path}", nameof(path), ex);
+        }
 
         // Trim trailing directory separators, but keep a root separator ("C:\", "/").
         while (full.Length > 1 && full.EndsWith(Path.DirectorySeparatorChar) &&
@@ -112,7 +135,7 @@ public sealed class Scheduler
             if (string.IsNullOrEmpty(active)) continue;
             string canonicalActive;
             try { canonicalActive = CanonicalizeWorktreePath(active); }
-            catch { continue; } // an active entry we cannot parse is not a real conflict
+            catch (ArgumentException) { return (false, "An active worktree identity could not be established; dispatch blocked."); }
             if (string.Equals(canonicalWorktree, canonicalActive, StringComparison.OrdinalIgnoreCase))
             {
                 return (false,

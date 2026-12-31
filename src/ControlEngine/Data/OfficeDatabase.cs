@@ -53,6 +53,8 @@ public sealed class OfficeDatabase : IDisposable
             new Migration005_WorktreeReservationFix(),
             new Migration006_CommandStateMigration(),
             new Migration007_ApprovalRevisionSequence(),
+            new Migration008_CorrectHistoricalOutcomes(),
+            new Migration009_TrustedRevisionAuthority(),
         };
 
         var runner = new MigrationRunner(_connection, migrations);

@@ -188,40 +188,17 @@ WHERE session_id = @sessionId";
     public async Task<CommandReconciliationResult> ReconcileAfterRestartAsync(
         CancellationToken ct = default)
     {
+        // Recover expired in-flight attempts before taking the reconciliation snapshot.
+        await _commandQueue.RecoverInterruptedCommandsAsync(ct);
+        await _commandQueue.ReconcileStaleClaimsAsync(ct);
         var pending = await _commandQueue.ListPendingAsync(ct);
         var staleClaims = await _commandQueue.ListStaleClaimsAsync(ct);
-        var interrupted = await _commandQueue.RecoverInterruptedCommandsAsync(ct);
 
-        var safeToRetry = new List<Command>();
-        var needsOperatorReview = new List<Command>();
-
-        foreach (var cmd in pending)
-        {
-            // Pending commands haven't been claimed yet; safe to attempt if idempotent.
-            if (cmd.IsIdempotent)
-                safeToRetry.Add(cmd);
-            else
-                needsOperatorReview.Add(cmd);
-        }
-
-        foreach (var cmd in staleClaims)
-        {
-            // Expired claims: idempotent ones can be retried, non-idempotent need review.
-            if (cmd.IsIdempotent)
-                safeToRetry.Add(cmd);
-            else
-                needsOperatorReview.Add(cmd);
-        }
-
-        foreach (var cmd in interrupted)
-        {
-            // Recovered interrupted commands: idempotent ones are back in queued
-            // (safe to retry), non-idempotent ones are now uncertain (need review).
-            if (cmd.IsIdempotent)
-                safeToRetry.Add(cmd);
-            else
-                needsOperatorReview.Add(cmd);
-        }
+        // An uncertain historical result is never safe to replay merely because
+        // the command was marked idempotent. It needs explicit reconciliation.
+        var safeToRetry = pending.Where(cmd => cmd.IsIdempotent).ToList();
+        var needsOperatorReview = pending.Where(cmd => !cmd.IsIdempotent)
+            .Concat(staleClaims).DistinctBy(cmd => cmd.CommandId).ToList();
 
         return new CommandReconciliationResult
         {

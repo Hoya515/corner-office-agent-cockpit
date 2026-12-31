@@ -74,14 +74,15 @@ public class ObserveAdapterTests
         Assert.Contains("Observe database not found", health.Note);
     }
 
+    // R2-006: ReadEventsAsync throws NotSupportedException when event retrieval
+    // is unimplemented, rather than returning a successful empty collection.
     [Fact]
-    public async Task Read_events_returns_empty_when_not_implemented()
+    public async Task Read_events_throws_not_supported_when_not_implemented()
     {
         var adapter = new ObserveAdapter();
 
-        var events = await adapter.ReadEventsAsync("session-1", 0);
-
-        Assert.Empty(events);
+        await Assert.ThrowsAsync<NotSupportedException>(() =>
+            adapter.ReadEventsAsync("session-1", 0));
     }
 
     // R2-006: Even when configured, read_events must be reported as unsupported

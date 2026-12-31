@@ -74,12 +74,12 @@ public sealed class ClaudeCodeAdapter : IProviderAdapter
         notes.Add("message: intercom via authenticated provider adapter not yet implemented");
         notes.Add("acknowledge: acknowledgement semantics not yet validated");
 
-        _healthy = cliAvailable;
+        _healthy = false;
         _healthNote = string.Join("; ", notes);
 
         return Task.FromResult(new ProviderHealth
         {
-            Healthy = cliAvailable,
+            Healthy = false,
             Note = _healthNote,
             Capabilities = Capabilities,
             ProbedAt = DateTimeOffset.UtcNow
@@ -114,7 +114,7 @@ public sealed class ClaudeCodeAdapter : IProviderAdapter
     {
         // Claude Code telemetry flows through the Observe adapter; this control adapter
         // does not duplicate telemetry reads.
-        return Task.FromResult<IReadOnlyList<EventDto>>(Array.Empty<EventDto>());
+        throw new NotSupportedException("Claude Code telemetry is not implemented in this adapter.");
     }
 
     private bool IsClaudeCliAvailable(CancellationToken ct)
