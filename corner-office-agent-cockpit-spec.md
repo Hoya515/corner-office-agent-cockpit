@@ -145,6 +145,10 @@ Adapters must expose observed capabilities and version, identity, health, availa
 
 For each adapter, validate start/resume, observe, gate, cancel, message, and acknowledgement separately. An unsupported capability stays disabled (with an explanation). A provider's native permission restrictions are always authoritative and cannot be broadened by a cockpit stamp.
 
+### FCC development execution profile
+
+The [FCC development routing and independent QA profile](docs/fcc-development-routing.md) defines an approved local inference routing preset (Inkling lead, Nemotron Super bounded tasks), not a new source of agent authority. Model selection, verified actual model, fallback provenance, task/attempt state and telemetry freshness are separate from employee role and provider control capabilities. Unknown actual routes must remain unknown; no OpenAI route is allowed for this FCC profile. Rune operates independently through ChatGPT and authorized GitHub handoffs. Read-only configuration discovery, drift reporting, bounded parallelism and native permission enforcement are gated by capability validation. Do not silently change FCC settings, grant new permissions or claim unverified controls.
+
 ### Identity, execution and safety
 
 Use stable employee IDs (role + provider bindings) separate from execution session IDs, project IDs, and task/run IDs. Link GitHub work by repository identity, issue/PR number and exact head SHA. Isolate assignments in worktrees; detect conflicting branch/worktree ownership and require explicit resolution. Keep agent-generated text and tool payloads untrusted; never treat them as executable control instructions.
@@ -168,7 +172,7 @@ Logical entities (schema, indexes, constraints and migrations are Phase 1 design
 | Desks | Employee layout and display preferences |
 | Tasks | Requirements, acceptance criteria, assignment, lifecycle, project and issue link |
 | Task dependencies | Directed dependency graph; reject cycles |
-| Runs | Task attempts, session/worktree/branch/commit links |
+| Runs | Task attempts, session/worktree/branch/commit links; optional requested and observed route provenance, verification, fallback reason and correlated attempt identifiers |
 | Events | Normalized telemetry with source event ID, cursor and observed timestamps |
 | Approval requests | Specific action or PR head, risk, scope, expiry, state and evidence |
 | Decisions | Append-only actor, target fingerprint, decision, comment, time |
