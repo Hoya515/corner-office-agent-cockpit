@@ -110,10 +110,13 @@ public sealed class ObserveAdapter : IProviderAdapter
     public Task<IReadOnlyList<EventDto>> ReadEventsAsync(string sessionId, long afterCursor,
         CancellationToken ct = default)
     {
-        // Not yet implemented against a real observe.db or API. Return empty and let
-        // the caller check Capabilities/HealthNote before treating an empty feed as
-        // meaningful telemetry.
-        return Task.FromResult<IReadOnlyList<EventDto>>(Array.Empty<EventDto>());
+        // R2-006: Return an explicit unsupported result when event retrieval is
+        // unimplemented, rather than a successful empty collection that could be
+        // mistaken for real (empty) telemetry. read_events is not yet implemented
+        // against a real observe.db or API.
+        throw new NotSupportedException(
+            "read_events is not implemented against a real observe.db or API. " +
+            "Check Capabilities and HealthNote before calling ReadEventsAsync.");
     }
 
     private static (bool healthy, string note) ProbeDbPath(string path)
@@ -139,7 +142,7 @@ public sealed class ObserveAdapter : IProviderAdapter
             using var client = new System.Net.Http.HttpClient { Timeout = TimeSpan.FromSeconds(3) };
             var resp = await client.GetAsync($"{_apiBaseUrl!.TrimEnd('/')}/health", ct);
             if (resp.IsSuccessStatusCode)
-                return (true, "Observe API reachable");
+                return (false, "Observe API reachable, but event retrieval is not implemented or validated.");
             return (false, $"Observe API returned {resp.StatusCode}");
         }
         catch (Exception ex)

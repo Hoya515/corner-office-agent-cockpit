@@ -1,3 +1,4 @@
+using CornerOffice.Cockpit.Engine;
 using CornerOffice.Cockpit.Adapters.ClaudeCode;
 using CornerOffice.Cockpit.Adapters.Observe;
 using CornerOffice.Cockpit.Engine.Data;
@@ -5,16 +6,23 @@ using CornerOffice.Cockpit.Engine.Services;
 using CornerOffice.Cockpit.Shared.Contracts;
 
 var builder = WebApplication.CreateBuilder(args);
+var access = new LocalAccess(Environment.GetEnvironmentVariable("CORNER_OFFICE_ACCESS_TOKEN"));
 
 // Office Control Engine — localhost-only binding by default (spec security requirement).
-builder.WebHost.UseUrls("http://127.0.0.1:5173");
+builder.WebHost.ConfigureKestrel(options => options.Listen(System.Net.IPAddress.Loopback, 5173));
 
 // Office SQLite (separate from Agents Observe observe.db).
 var dbPath = Path.Combine(
     Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
     "CornerOffice.Cockpit", "office.db");
+var overridePath = Environment.GetEnvironmentVariable("CORNER_OFFICE_DB_PATH");
+if (!string.IsNullOrWhiteSpace(overridePath))
+{
+    if (!Path.IsPathFullyQualified(overridePath)) throw new InvalidOperationException("CORNER_OFFICE_DB_PATH must be absolute.");
+    dbPath = Path.GetFullPath(overridePath);
+}
 Directory.CreateDirectory(Path.GetDirectoryName(dbPath)!);
-var connectionString = $"Data Source={dbPath}";
+var connectionString = new Microsoft.Data.Sqlite.SqliteConnectionStringBuilder { DataSource = dbPath }.ToString();
 
 // Register the Office database as a singleton (SQLite WAL mode, single writer).
 builder.Services.AddSingleton(new OfficeDatabase(connectionString));
@@ -53,67 +61,8 @@ builder.Services.AddControllers();
 
 var app = builder.Build();
 
-// --- Security middleware ---
-
-// 1. Localhost-only: reject any non-loopback host. Defense in depth beyond UseUrls.
-app.Use(async (context, next) =>
-{
-    var host = context.Request.Host.Host;
-    if (!host.Equals("127.0.0.1", StringComparison.OrdinalIgnoreCase) &&
-        !host.Equals("localhost", StringComparison.OrdinalIgnoreCase) &&
-        !host.Equals("::1", StringComparison.OrdinalIgnoreCase))
-    {
-        context.Response.StatusCode = 403;
-        await context.Response.WriteAsync("Control endpoints are localhost-only.");
-        return;
-    }
-    await next();
-});
-
-// 2. Origin/CSRF protection for browser clients.
-//    Reject cross-origin requests to mutating endpoints (POST/PUT/DELETE/PATCH)
-//    unless they carry a matching Origin or same-origin Referer.
-//    GET/HEAD/OPTIONS are read-only and exempt.
-app.Use(async (context, next) =>
-{
-    if (HttpMethods.IsGet(context.Request.Method) ||
-        HttpMethods.IsHead(context.Request.Method) ||
-        HttpMethods.IsOptions(context.Request.Method))
-    {
-        await next();
-        return;
-    }
-
-    var origin = context.Request.Headers.Origin.ToString();
-    var referer = context.Request.Headers.Referer.ToString();
-    var host = context.Request.Host.Host;
-
-    bool sameOrigin =
-        !string.IsNullOrEmpty(origin) &&
-        (origin.Equals($"http://{host}", StringComparison.OrdinalIgnoreCase) ||
-         origin.Equals($"http://{host}:5173", StringComparison.OrdinalIgnoreCase));
-
-    bool sameReferer =
-        !string.IsNullOrEmpty(referer) &&
-        (referer.StartsWith($"http://{host}/", StringComparison.OrdinalIgnoreCase) ||
-         referer.StartsWith($"http://{host}:5173/", StringComparison.OrdinalIgnoreCase));
-
-    if (!sameOrigin && !sameReferer)
-    {
-        context.Response.StatusCode = 403;
-        await context.Response.WriteAsync("Cross-origin request blocked; missing matching Origin or Referer.");
-        return;
-    }
-
-    await next();
-});
-
-// 3. Per-install authorization placeholder.
-//    Spec: "per-install authorization for control endpoints" is enforced at the
-//    deployment layer. That layer is not yet implemented in this tree. All control
-//    endpoints currently proceed past the middleware above; Phase 1 must add the
-//    per-install authorization check here before exposing mutating endpoints to
-//    any caller beyond the local operator.
+// Fail closed before controller or database access.
+app.Use((context, next) => access.InvokeAsync(context, next));
 
 app.MapControllers();
 

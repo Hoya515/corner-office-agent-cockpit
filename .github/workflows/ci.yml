@@ -4,7 +4,7 @@ on:
   push:
     branches: [main, fix/phase-0-stabilization]
   pull_request:
-    branches: [main]
+    branches: [main, fix/phase-0-stabilization]
 
 env:
   DOTNET_CLI_TELEMETRY_OPTOUT: 1

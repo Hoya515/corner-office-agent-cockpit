@@ -422,9 +422,8 @@ SELECT command_id, target_type, target_id, operation, payload, expires_at,
        preconditions, is_idempotent, status, claimed_by, claimed_at,
        claim_token, completed_at, outcome, created_at
 FROM commands
-WHERE status IN ('claimed', 'uncertain')
-  AND claimed_at IS NOT NULL
-  AND claimed_at < @leaseExpiry
+WHERE status = 'uncertain' OR (status = 'claimed'
+  AND (claimed_at IS NULL OR claimed_at < @leaseExpiry))
 ORDER BY claimed_at ASC";
         cmd.Parameters.AddWithValue("@leaseExpiry", leaseExpiry);
 

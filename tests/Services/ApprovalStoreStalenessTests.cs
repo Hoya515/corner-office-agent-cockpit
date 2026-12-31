@@ -152,9 +152,9 @@ public class ApprovalStoreStalenessTests : IClassFixture<DatabaseTestFixture>
             RequestedBy = "employee-1",
         });
 
-        // The current/latest request is not stale.
+        // A new approval request cannot establish trusted authority over a conflicting revision.
         var stale = await store.IsStaleAsync("approval-2");
-        Assert.False(stale);
+        Assert.True(stale);
 
         // The older request is stale.
         var staleOld = await store.IsStaleAsync("approval-1");
@@ -194,10 +194,10 @@ public class ApprovalStoreStalenessTests : IClassFixture<DatabaseTestFixture>
             RequestedBy = "employee-1",
         });
 
-        // Only the latest (approval-3) is current; approval-1 and approval-2 are stale.
+        // All conflicting revisions are stale until a trusted reconciliation.
         Assert.True(await store.IsStaleAsync("approval-1"));
         Assert.True(await store.IsStaleAsync("approval-2"));
-        Assert.False(await store.IsStaleAsync("approval-3"));
+        Assert.True(await store.IsStaleAsync("approval-3"));
     }
 
     [Fact]
@@ -255,7 +255,7 @@ public class ApprovalStoreStalenessTests : IClassFixture<DatabaseTestFixture>
     // timestamps but different fingerprints are ambiguous — CreateApprovalAsync
     // throws rather than silently resolving by timestamp.
     [Fact]
-    public async Task Identical_timestamps_conflicting_fingerprints_rejected()
+    public async Task Identical_timestamps_conflicting_fingerprints_invalidate_both()
     {
         using var db = _fixture.CreateDatabase();
         var store = new ApprovalStore(db);
@@ -273,16 +273,16 @@ public class ApprovalStoreStalenessTests : IClassFixture<DatabaseTestFixture>
         });
 
         // Conflicting fingerprint at the identical timestamp — ambiguous, rejected.
-        await Assert.ThrowsAsync<InvalidOperationException>(() =>
-            store.CreateApprovalAsync(new ApprovalRequest
-            {
+        await store.CreateApprovalAsync(new ApprovalRequest {
                 ApprovalId = "approval-conflict",
                 TargetType = "task",
                 TargetId = "task-1",
                 TargetRevisionFingerprint = "sha-conflict",
                 RequestedAt = sameInstant,
                 RequestedBy = "employee-2",
-            }));
+            });
+        Assert.True(await store.IsStaleAsync("approval-first"));
+        Assert.True(await store.IsStaleAsync("approval-conflict"));
     }
 
     // R2-003: Same fingerprint at identical timestamps is NOT ambiguous — no
@@ -351,8 +351,8 @@ public class ApprovalStoreStalenessTests : IClassFixture<DatabaseTestFixture>
             RequestedBy = "employee-1",
         });
 
-        // The first write (lower sequence) remains current; backdated is stale.
-        Assert.False(await store.IsStaleAsync("approval-new"));
+        // Conflicting requests cannot restore authority regardless of timestamp.
+        Assert.True(await store.IsStaleAsync("approval-new"));
         Assert.True(await store.IsStaleAsync("approval-backdated"));
     }
 
@@ -497,8 +497,8 @@ public class ApprovalStoreStalenessTests : IClassFixture<DatabaseTestFixture>
         // The original approval is now stale (target moved on).
         Assert.True(await store.IsStaleAsync("approval-original"));
 
-        // The updated approval is current.
-        Assert.False(await store.IsStaleAsync("approval-updated"));
+        // The conflicting new approval is not authoritative.
+        Assert.True(await store.IsStaleAsync("approval-updated"));
     }
 
     [Fact]
@@ -529,7 +529,7 @@ VALUES ('approval-orphan', 'task', 'task-1', 'sha-orphan', 'employee-1',
     // rejected at creation time — the second conflicting CreateApprovalAsync
     // throws rather than creating an ambiguous revision.
     [Fact]
-    public async Task Conflicting_revision_same_timestamp_rejected_on_create()
+    public async Task Conflicting_revision_same_timestamp_persists_uncertain_authority()
     {
         using var db = _fixture.CreateDatabase();
         var store = new ApprovalStore(db);
@@ -547,16 +547,16 @@ VALUES ('approval-orphan', 'task', 'task-1', 'sha-orphan', 'employee-1',
         });
 
         // Conflicting fingerprint at identical timestamp — ambiguous, rejected.
-        await Assert.ThrowsAsync<InvalidOperationException>(() =>
-            store.CreateApprovalAsync(new ApprovalRequest
-            {
+        await store.CreateApprovalAsync(new ApprovalRequest {
                 ApprovalId = "approval-conflict",
                 TargetType = "task",
                 TargetId = "task-1",
                 TargetRevisionFingerprint = "sha-conflict",
                 RequestedAt = sameInstant,
                 RequestedBy = "employee-2",
-            }));
+            });
+        Assert.True(await store.IsStaleAsync("approval-first"));
+        Assert.True(await store.IsStaleAsync("approval-conflict"));
     }
 
     // R2-003: Same fingerprint at identical timestamps is NOT ambiguous — no

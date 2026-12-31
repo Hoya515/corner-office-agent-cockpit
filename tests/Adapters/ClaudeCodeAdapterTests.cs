@@ -29,6 +29,7 @@ public class ClaudeCodeAdapterTests
         // in the environment. ProbeHealthAsync handles a missing CLI gracefully
         // without crashing, so the test passes in any environment.
         Assert.Equal(ProviderCapability.None, health.Capabilities);
+        Assert.False(health.Healthy);
         Assert.NotNull(health.Note);
         Assert.Contains("Agents Observe adapter", health.Note);
     }
@@ -44,10 +45,14 @@ public class ClaudeCodeAdapterTests
         Assert.False(observe.Supported);
         Assert.Contains("Agents Observe adapter", observe.UnsupportedReason);
 
+        // R2-009: The start_resume unsupported reason depends on whether the
+        // Claude CLI is installed (present vs not available on PATH), so the
+        // test must not assert on environment-specific reason text. Verify only
+        // that the operation is unsupported with a non-null reason.
         var startResume = Assert.Single(ops, o => o.Name == "start_resume");
         Assert.False(startResume.Supported);
         Assert.NotNull(startResume.UnsupportedReason);
-        Assert.Contains("not yet implemented", startResume.UnsupportedReason);
+        Assert.NotEmpty(startResume.UnsupportedReason);
 
         var gate = Assert.Single(ops, o => o.Name == "gate");
         Assert.False(gate.Supported);
@@ -59,12 +64,12 @@ public class ClaudeCodeAdapterTests
     }
 
     [Fact]
-    public async Task Read_events_returns_empty_telemetry_handled_by_observe_adapter()
+    public async Task Read_events_explicitly_reports_unsupported()
     {
         var adapter = new ClaudeCodeAdapter();
 
-        var events = await adapter.ReadEventsAsync("session-1", 0);
+        await Assert.ThrowsAsync<NotSupportedException>(() => adapter.ReadEventsAsync("session-1", 0));
 
-        Assert.Empty(events);
+
     }
 }
